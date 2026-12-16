@@ -1,0 +1,182 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-app: #0c1119;
+  --bg-sidebar: #0e141e;
+  --bg-panel: #151e2a;
+  --bg-panel-hover: #1b2636;
+  --bg-elevated: #1c2737;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-divider: rgba(255, 255, 255, 0.045);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #eef4fa;
+  --text-secondary: #98a8bc;
+  --text-muted: #6c7c92;
+  --accent: #5be1b5;
+  --accent-hover: #72e8c2;
+  --accent-soft: rgba(91, 225, 181, 0.14);
+  --accent-text: #071412;
+  --amber: #f5be72;
+  --amber-soft: rgba(245, 190, 114, 0.14);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --glass-bg: rgba(15, 22, 33, 0.86);
+  --slider-track: rgba(255, 255, 255, 0.14);
+}
+
+[data-theme="light"] {
+  --bg-app: #f4f7fb;
+  --bg-sidebar: #ffffff;
+  --bg-panel: #ffffff;
+  --bg-panel-hover: #eef3f9;
+  --bg-elevated: #f8fafc;
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border-divider: rgba(15, 23, 42, 0.055);
+  --border-strong: rgba(15, 23, 42, 0.15);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #109e72;
+  --accent-hover: #0d8560;
+  --accent-soft: rgba(16, 158, 114, 0.12);
+  --accent-text: #ffffff;
+  --amber: #b45309;
+  --amber-soft: rgba(245, 158, 11, 0.15);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.12);
+  --glass-bg: rgba(255, 255, 255, 0.9);
+  --slider-track: rgba(15, 23, 42, 0.12);
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+}
+
+.divide-y > :not(:first-child) {
+  border-color: var(--border-divider) !important;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+  border-radius: 10px;
+  transition: all 0.16s ease;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  transition: all 0.16s ease;
+}
+.btn-ghost:hover:not(:disabled) {
+  background: var(--bg-panel-hover);
+  border-color: var(--border-strong);
+}
+
+.glass-bar {
+  background: var(--glass-bg);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-top: 1px solid var(--border-subtle);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
+
+/* Custom sleek audio progress & volume slider (no native white border) */
+.em-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  border: none;
+  outline: none;
+  cursor: pointer;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--pct, 0%),
+    var(--slider-track) var(--pct, 0%),
+    var(--slider-track) 100%
+  );
+  transition: height 0.15s ease;
+}
+.em-slider:hover {
+  height: 5px;
+}
+.em-slider::-webkit-slider-runnable-track {
+  height: 100%;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+}
+.em-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 999px;
+  border: none;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(91, 225, 181, 0.22);
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+.em-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+  box-shadow: 0 0 0 5px rgba(91, 225, 181, 0.28);
+}
+.em-slider::-moz-range-track {
+  height: 100%;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+}
+.em-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: none;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(91, 225, 181, 0.22);
+}

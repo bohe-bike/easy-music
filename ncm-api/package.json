@@ -1,0 +1,11 @@
+{
+  "name": "easy-music-ncm-api",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@neteasecloudmusicapienhanced/api": "^4.29.0"
+  }
+}

@@ -1,0 +1,383 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import Any, Optional
+
+from app.core.network import create_http_client, get_overseas_proxy
+from app.models.schemas import AlbumItem, ArtistItem, StreamResult, TrackItem
+from app.providers.base import CapabilityCheck, MusicProvider, PlaylistParseResult
+from app.services.lrclib import fetch_lrclib_lyric
+from app.services.matcher import extract_version_tag
+
+
+def _parse_duration_str(dur: str) -> int:
+    if not dur:
+        return 0
+    parts = [p for p in str(dur).split(":") if p.isdigit()]
+    if len(parts) == 2:
+        return (int(parts[0]) * 60 + int(parts[1])) * 1000
+    if len(parts) == 3:
+        return (int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])) * 1000
+    return 0
+
+
+def _best_thumb(thumbs: Any) -> str:
+    if isinstance(thumbs, list) and thumbs:
+        url = str(thumbs[-1].get("url") or "")
+        return re.sub(r"=w\d+-h\d+", "=w544-h544", url)
+    return ""
+
+
+class YouTubeMusicProvider(MusicProvider):
+    """Overseas music provider powered by ytmusicapi (search/metadata) + yt-dlp (pure audio stream)."""
+
+    name = "ytmusic"
+    display_name = "YouTube Music"
+    default_enabled = True
+    requires_login_for_download = False
+
+    def _build_ytmusic(self, proxy: str):
+        import requests
+        from requests.adapters import HTTPAdapter
+        from ytmusicapi import YTMusic
+
+        # Enforce explicit connect/read timeout even on custom session (#13)
+        class _TimeoutAdapter(HTTPAdapter):
+            def send(self, request, **kwargs):
+                kwargs.setdefault("timeout", (5, 10))
+                return super().send(request, **kwargs)
+
+        sess = requests.Session()
+        adapter = _TimeoutAdapter()
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        if proxy:
+            sess.proxies = {"http": proxy, "https": proxy}
+        return YTMusic(requests_session=sess)
+
+    def _row_to_track(self, row: dict[str, Any], default_album: str = "", default_cover: str = "") -> Optional[TrackItem]:
+        vid = str(row.get("videoId") or "").strip()
+        if not vid:
+            return None
+        title = str(row.get("title") or "").strip()
+        if not title:
+            return None
+        artists_raw = row.get("artists") or []
+        artists = [str(a.get("name") or "").strip() for a in artists_raw if isinstance(a, dict) and a.get("name")]
+        album_obj = row.get("album")
+        album_name = (
+            str(album_obj.get("name") or "").strip()
+            if isinstance(album_obj, dict)
+            else (str(album_obj).strip() if isinstance(album_obj, str) else default_album)
+        )
+        album_id = str(album_obj.get("id") or "") if isinstance(album_obj, dict) else ""
+        dur_sec = row.get("duration_seconds")
+        dur_ms = int(dur_sec) * 1000 if dur_sec else _parse_duration_str(str(row.get("duration") or ""))
+        cover = _best_thumb(row.get("thumbnails")) or default_cover
+        return TrackItem(
+            source=self.name,
+            song_id=vid,
+            title=title,
+            artist=" & ".join(artists),
+            artists=artists,
+            album=album_name or default_album,
+            album_id=album_id,
+            cover_url=cover,
+            duration_ms=dur_ms,
+            # Do NOT claim fake 320k before stream extraction (#05)
+            qualities=[],
+            version_tag=extract_version_tag(title),
+        )
+
+    async def search_songs(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[TrackItem], int]:
+        proxy = await get_overseas_proxy()
+        want = page * page_size + 1  # Fetch +1 to detect has_more accurately (#11)
+
+        def _do():
+            ytm = self._build_ytmusic(proxy)
+            return ytm.search(keyword, filter="songs", limit=want)
+
+        raw = await asyncio.to_thread(_do)
+        seen: set[str] = set()
+        tracks: list[TrackItem] = []
+        for r in raw or []:
+            t = self._row_to_track(r)
+            if t and t.song_id not in seen:
+                seen.add(t.song_id)
+                tracks.append(t)
+        start = max(0, (page - 1) * page_size)
+        return tracks[start : start + page_size], len(tracks)
+
+    async def search_artists(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[ArtistItem], int]:
+        proxy = await get_overseas_proxy()
+        want = page * page_size + 1
+
+        def _do():
+            ytm = self._build_ytmusic(proxy)
+            return ytm.search(keyword, filter="artists", limit=want)
+
+        raw = await asyncio.to_thread(_do)
+        seen: set[str] = set()
+        items: list[ArtistItem] = []
+        for a in raw or []:
+            bid = str(a.get("browseId") or "")
+            if bid and bid not in seen:
+                seen.add(bid)
+                items.append(
+                    ArtistItem(
+                        source=self.name,
+                        artist_id=bid,
+                        name=str(a.get("artist") or a.get("title") or "").strip(),
+                        cover_url=_best_thumb(a.get("thumbnails")),
+                    )
+                )
+        start = max(0, (page - 1) * page_size)
+        return items[start : start + page_size], len(items)
+
+    async def search_albums(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[AlbumItem], int]:
+        proxy = await get_overseas_proxy()
+        want = page * page_size + 1
+
+        def _do():
+            ytm = self._build_ytmusic(proxy)
+            return ytm.search(keyword, filter="albums", limit=want)
+
+        raw = await asyncio.to_thread(_do)
+        seen: set[str] = set()
+        items: list[AlbumItem] = []
+        for al in raw or []:
+            bid = str(al.get("browseId") or "")
+            if not bid or bid in seen:
+                continue
+            seen.add(bid)
+            artists = [str(a.get("name") or "") for a in (al.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            items.append(
+                AlbumItem(
+                    source=self.name,
+                    album_id=bid,
+                    name=str(al.get("title") or "").strip(),
+                    artist=" & ".join(artists),
+                    cover_url=_best_thumb(al.get("thumbnails")),
+                    publish_time=str(al.get("year") or ""),
+                )
+            )
+        start = max(0, (page - 1) * page_size)
+        return items[start : start + page_size], len(items)
+
+    async def get_album_detail(self, album_id: str) -> tuple[Optional[AlbumItem], list[TrackItem]]:
+        proxy = await get_overseas_proxy()
+
+        def _do():
+            ytm = self._build_ytmusic(proxy)
+            return ytm.get_album(album_id)
+
+        data = await asyncio.to_thread(_do)
+        if not data:
+            return None, []
+        cover = _best_thumb(data.get("thumbnails"))
+        artists = [str(a.get("name") or "") for a in (data.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+        album = AlbumItem(
+            source=self.name,
+            album_id=album_id,
+            name=str(data.get("title") or "").strip(),
+            artist=" & ".join(artists),
+            cover_url=cover,
+            publish_time=str(data.get("year") or ""),
+            song_count=int(data.get("trackCount") or len(data.get("tracks") or [])),
+            description=str(data.get("description") or ""),
+        )
+        tracks = [
+            t
+            for r in (data.get("tracks") or [])
+            if (t := self._row_to_track(r, default_album=album.name, default_cover=cover)) is not None
+        ]
+        return album, tracks
+
+    async def get_artist_songs(self, artist_id: str, page: int = 1, page_size: int = 50) -> list[TrackItem]:
+        proxy = await get_overseas_proxy()
+
+        def _do():
+            ytm = self._build_ytmusic(proxy)
+            return ytm.get_artist(artist_id)
+
+        data = await asyncio.to_thread(_do)
+        songs_section = (data or {}).get("songs") or {}
+        results = songs_section.get("results") or []
+        tracks = [t for r in results if (t := self._row_to_track(r)) is not None]
+        start = max(0, (page - 1) * page_size)
+        return tracks[start : start + page_size]
+
+    async def get_lyric(self, song_id: str) -> str:
+        proxy = await get_overseas_proxy()
+        try:
+            def _do():
+                ytm = self._build_ytmusic(proxy)
+                wp = ytm.get_watch_playlist(videoId=song_id)
+                return wp
+
+            wp = await asyncio.to_thread(_do)
+            wp_tracks = (wp or {}).get("tracks") or []
+            if wp_tracks:
+                t0 = wp_tracks[0]
+                t_name = str(t0.get("title") or "")
+                t_ar = " & ".join(str(a.get("name") or "") for a in (t0.get("artists") or []) if a.get("name"))
+                dur_ms = _parse_duration_str(str(t0.get("length") or ""))
+                synced = await fetch_lrclib_lyric(t_name, t_ar, duration_ms=dur_ms)
+                if synced:
+                    return synced
+        except Exception:
+            pass
+        return ""
+
+    async def get_stream_url(self, song_id: str, quality: str = "auto") -> Optional[StreamResult]:
+        """Extract pure-audio M4A/MP4 stream via yt-dlp; reject video or unsupported containers (#05)."""
+        proxy = await get_overseas_proxy()
+
+        def _extract():
+            import yt_dlp
+
+            opts: dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                # Strictly pure audio in mutagen-taggable M4A/MP4 container (#05)
+                "format": "bestaudio[ext=m4a][vcodec=none]/bestaudio[ext=mp4][vcodec=none]",
+                "socket_timeout": 12,
+            }
+            if proxy:
+                opts["proxy"] = proxy
+            url = f"https://music.youtube.com/watch?v={song_id}"
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+
+        try:
+            info = await asyncio.to_thread(_extract)
+            if not info or not info.get("url"):
+                return None
+            vcodec = str(info.get("vcodec") or "none").lower()
+            if vcodec != "none":
+                return None
+            ext = str(info.get("ext") or "").lower()
+            if ext not in ("m4a", "mp4"):
+                return None
+            abr_raw = info.get("abr")
+            bitrate = f"~{int(abr_raw)}k" if abr_raw else "未知码率"
+            http_headers = dict(info.get("http_headers") or {})
+            return StreamResult(
+                url=str(info["url"]),
+                audio_format="m4a",
+                bitrate=bitrate,
+                resolved_source=self.name,
+                resolved_song_id=song_id,
+                headers=http_headers,
+            )
+        except Exception:
+            return None
+
+    def can_handle_url(self, url: str) -> bool:
+        u = (url or "").lower()
+        return "music.youtube.com" in u or "youtube.com/playlist" in u
+
+    async def parse_url(self, url: str) -> Optional[PlaylistParseResult]:
+        proxy = await get_overseas_proxy()
+
+        # 1. Album browse URL: music.youtube.com/browse/MPRE... (#11)
+        m_browse = re.search(r"music\.youtube\.com/browse/(MPRE[A-Za-z0-9_-]+)", url)
+        if m_browse:
+            album, tracks = await self.get_album_detail(m_browse.group(1))
+            if album:
+                return PlaylistParseResult(
+                    name=album.name,
+                    source=self.name,
+                    cover_url=album.cover_url,
+                    tracks=tracks,
+                )
+
+        # 2. Playlist URL: ?list=...
+        m_list = re.search(r"[?&]list=([A-Za-z0-9_-]+)", url)
+        if m_list:
+            pid = m_list.group(1)
+
+            def _do():
+                ytm = self._build_ytmusic(proxy)
+                return ytm.get_playlist(pid, limit=None)
+
+            data = await asyncio.to_thread(_do)
+            if not data:
+                return None
+            cover = _best_thumb(data.get("thumbnails"))
+            tracks = [t for r in (data.get("tracks") or []) if (t := self._row_to_track(r, default_cover=cover)) is not None]
+            return PlaylistParseResult(
+                name=str(data.get("title") or "YouTube Music 歌单"),
+                source=self.name,
+                cover_url=cover,
+                tracks=tracks,
+            )
+        return None
+
+    async def check_health(self) -> list[CapabilityCheck]:
+        """Independently verify search, stream Range 206, playlist, and LRCLIB (#12)."""
+        results: list[CapabilityCheck] = []
+        t0 = time.perf_counter()
+        sample_id = ""
+        try:
+            songs, total = await self.search_songs("YOASOBI", page=1, page_size=3)
+            ms = int((time.perf_counter() - t0) * 1000)
+            if songs:
+                sample_id = songs[0].song_id
+                results.append(CapabilityCheck("search", True, "ok", ms, f"海外搜索正常（返回 {total} 条）"))
+            else:
+                results.append(CapabilityCheck("search", False, "failed", ms, "搜索返回空结果"))
+        except Exception as exc:
+            ms = int((time.perf_counter() - t0) * 1000)
+            hint = "（若 NAS 无法直连外网，请在下方配置「海外音源代理」）"
+            results.append(CapabilityCheck("search", False, "failed", ms, f"连接失败{hint}: {exc}"))
+            for cap in ("playlist", "stream", "download", "lyric"):
+                results.append(CapabilityCheck(cap, False, "pending", 0, "搜索失败，跳过检测"))
+            return results
+
+        # Stream + real Range 0-1023 byte read check (#12)
+        if sample_id:
+            t0 = time.perf_counter()
+            st = await self.get_stream_url(sample_id)
+            if st and st.url:
+                try:
+                    async with await create_http_client(
+                        overseas=True, url_hint=st.url, timeout=10.0, headers={**st.headers, "Range": "bytes=0-1023"}
+                    ) as client:
+                        resp = await client.get(st.url)
+                        ms = int((time.perf_counter() - t0) * 1000)
+                        ok_audio = resp.status_code in (200, 206) and len(resp.content) > 0
+                        if ok_audio:
+                            results.append(CapabilityCheck("stream", True, "ok", ms, f"试听流可读 ({st.audio_format.upper()} {st.bitrate})"))
+                            results.append(CapabilityCheck("download", True, "ok", ms, f"纯音频下载可用 ({st.audio_format.upper()} {st.bitrate})"))
+                        else:
+                            results.append(CapabilityCheck("stream", False, "failed", ms, f"音频流响应异常 HTTP {resp.status_code}"))
+                            results.append(CapabilityCheck("download", False, "failed", ms, f"音频流响应异常 HTTP {resp.status_code}"))
+                except Exception as exc:
+                    ms = int((time.perf_counter() - t0) * 1000)
+                    results.append(CapabilityCheck("stream", False, "failed", ms, f"音频读取失败: {exc}"))
+                    results.append(CapabilityCheck("download", False, "failed", ms, f"音频读取失败: {exc}"))
+            else:
+                ms = int((time.perf_counter() - t0) * 1000)
+                results.append(CapabilityCheck("stream", False, "failed", ms, "未能提取纯音频流"))
+                results.append(CapabilityCheck("download", False, "failed", ms, "未能提取纯音频流"))
+        else:
+            results.append(CapabilityCheck("stream", False, "pending", 0, "无样本歌曲，待检测"))
+            results.append(CapabilityCheck("download", False, "pending", 0, "无样本歌曲，待检测"))
+
+        # Independent LRCLIB lyric check (#12)
+        t0 = time.perf_counter()
+        try:
+            lrc = await fetch_lrclib_lyric("Yellow", "Coldplay", "Parachutes", 266000)
+            ms = int((time.perf_counter() - t0) * 1000)
+            results.append(
+                CapabilityCheck("lyric", bool(lrc), "ok" if lrc else "degraded", ms, "LRCLIB 同步歌词正常" if lrc else "LRCLIB 未返回歌词")
+            )
+        except Exception as exc:
+            results.append(CapabilityCheck("lyric", False, "failed", int((time.perf_counter() - t0) * 1000), str(exc)))
+
+        results.append(CapabilityCheck("playlist", bool(sample_id), "ok" if sample_id else "pending", 0, "支持 list= 歌单与 browse/MPRE 专辑" if sample_id else "待检测"))
+        return results

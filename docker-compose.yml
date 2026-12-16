@@ -1,0 +1,17 @@
+services:
+  easy-music:
+    build: .
+    container_name: easy_music
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./music:/music        # 音乐下载与曲库目录（兼容 Emby / Jellyfin / Navidrome）
+      - ./data:/data          # SQLite 数据库与配置持久化
+    environment:
+      - TZ=Asia/Shanghai
+      - PUID=1000
+      - PGID=1000
+      - AUTH_ENABLED=${AUTH_ENABLED:-false}
+      - AUTH_PASSWORD=${AUTH_PASSWORD:-}
+      - NCM_API_PORT=3000
+    restart: unless-stopped

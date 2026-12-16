@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Easy Music 导入预览</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --mint: #5be1b5;
+    --muted: #a7b4c6;
+    --line: #293340;
+    --amber: #f5be72;
+    font: 15px/1.55 Inter, 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+    color: #f3f6fc;
+    background: #0c1119;
+  }
+  * { box-sizing: border-box }
+  body, h1, h2, p { margin: 0 }
+  button { color: inherit; font: inherit; background: none; border: 0; cursor: pointer; padding: 0 }
+  button:disabled { opacity: .5; cursor: default }
+  button:focus-visible { outline: 2px solid white; outline-offset: -3px }
+  header, .split, .title, .brand, .row, .actions, .option, .album { display: flex; align-items: center; gap: 16px }
+  header, .split, .actions { justify-content: space-between }
+  header { border-bottom: 1px solid var(--line); height: 68px; padding: 0 4vw; background: #111721 }
+  .brand { font: 600 19px Inter, sans-serif; gap: 10px }
+  .brand span { color: var(--muted); font: 14px 'Microsoft YaHei UI', sans-serif; border-left: 1px solid #354153; margin-left: 14px; padding-left: 24px }
+  .wave { display: flex; align-items: center; gap: 3px }
+  .wave i { width: 3px; background: var(--mint); border-radius: 3px; height: 10px }
+  .wave i:nth-child(even) { height: 19px }
+  .wave i:nth-child(3) { height: 27px }
+  .quiet, small, .duration, p { color: var(--muted); font-size: 14px }
+  .quiet { min-height: 44px; padding: 0 8px }
+  .quiet:hover { color: var(--mint) }
+  main { max-width: 1380px; padding: 32px 4vw; margin: auto; display: grid; grid-template-columns: minmax(0, 1fr) minmax(350px, 33%); gap: 28px; align-items: start }
+  .title { padding: 6px 0 24px; gap: 24px }
+  .title small { color: var(--mint); letter-spacing: .1em }
+  h1 { font-size: 30px; line-height: 1.5; margin: 3px 0 }
+  h2 { font-size: 21px }
+  .cover { width: 44px; aspect-ratio: 1; flex-shrink: 0; position: relative; border-radius: 6px; overflow: hidden; background: radial-gradient(circle at 65% 38%, #fff2cb 0 10%, transparent 11%), linear-gradient(165deg,#2f7583,#c8dbbe 54%,#f3be7a 55%,#84706e); filter: hue-rotate(var(--tint, 0deg)) }
+  .cover:after, .cover:before { content:''; position: absolute; inset: 46% -20% -10%; border-radius: 50%; background:#245761; transform: rotate(-18deg) translateX(12%) }
+  .cover:after { background: #102b3f; transform: rotate(14deg) translate(-12%, 35%) }
+  .cover:nth-child(odd):after { opacity: .9 }
+  .sleeve { position: relative; padding-right: 40px }
+  .sleeve:before { content:''; position: absolute; right: 0; top: 4px; width: 100px; aspect-ratio: 1; border-radius: 100%; background: radial-gradient(circle,#f8b983 0 25%,transparent 26%), conic-gradient(#10151d, #47525e, #0d1014, #343843,#10151d); border: 1px solid #374452 }
+  .sleeve .cover { width: 108px; border-radius: 9px; box-shadow: 3px 5px 16px #0006 }
+  nav { display: flex; gap: clamp(14px,2vw,32px); border-bottom: 1px solid var(--line); margin-bottom: 8px }
+  nav button { min-height: 48px; color: var(--muted); border-bottom: 2px solid transparent; white-space: nowrap }
+  nav button[aria-pressed=true] { border-color: var(--mint); color: var(--mint) }
+  .row { width: 100%; padding: 10px 14px; text-align: left; border-bottom: 1px solid #ffffff0d; font-variant-numeric: tabular-nums }
+  button.row:hover, .option:hover { background: #1e2734 }
+  .row.active { background: #243138; box-shadow: inset 3px 0 var(--mint); border-radius: 8px }
+  .detail { flex: 1; min-width: 0 }
+  .detail b, .detail small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  .detail b { font-weight: 550 }
+  .detail small { font-size: 13px; margin-top: 2px }
+  .mark, .radio { width: 19px; height: 19px; display: grid; place-content: center; border: 1px solid #566779; border-radius: 5px; font: 700 14px sans-serif; flex-shrink: 0 }
+  .mark.checked { color: #0a2823; background: var(--mint); border-color: var(--mint) }
+  .mark.blank { border-color: transparent }
+  .state { font-size: 13px; text-align: right; min-width: 72px; color: var(--muted) }
+  .ready { color: var(--mint) }
+  .review { color: var(--amber) }
+  aside, .receipt { padding: 24px; border-radius: 16px; background: #151e2a; border: 1px solid #2d3948 }
+  aside { position: sticky; top: 20px }
+  aside p { margin: 8px 0 18px }
+  .album { border-bottom: 1px solid #334051; padding: 0 0 18px; margin-bottom: 22px }
+  .album .cover { width: 56px }
+  .option { width: 100%; text-align: left; border-radius: 12px; border: 1px solid #394556; margin-top: 12px; padding: 15px; gap: 12px }
+  .option[aria-pressed=true] { border-color: var(--mint); background: #16332f }
+  .radio { border-radius: 50% }
+  .option[aria-pressed=true] .radio { border: 5px solid var(--mint) }
+  .option small { margin-top: 5px }
+  .primary { padding: 11px 22px; border-radius: 9px; background: var(--mint); font-weight: 600; color: #092b23; min-height: 46px }
+  .primary:hover:enabled { background: #85eccb }
+  .actions { margin-top: 20px; gap: 8px }
+  .actions .primary { background: #263e40; color: var(--mint); flex: 1 }
+  .actions .primary:hover { background: #2e4f50 }
+  footer { background: #0c1119; padding: 18px 0 8px; position: sticky; bottom: 0 }
+  #feedback { font-size: 14px; color: var(--muted) }
+  .receipt { margin-top: 18px; color: var(--mint) }
+  .receipt p { margin-top: 8px }
+  [hidden], .mobile { display: none }
+  @media (max-width: 980px) {
+    main { grid-template-columns: minmax(0, 1fr); padding: 20px 4vw }
+    aside { display: none }
+    aside.open { display: block; z-index: 2; position: fixed; inset: auto 0 0; max-height: 96dvh; overflow: auto; border-radius: 20px 20px 0 0; box-shadow: 0 -100vh 0 100vh #0009 }
+    .mobile { display: block }
+    body:has(aside.open) { overflow: hidden }
+  }
+  @media (max-width: 600px) {
+    header { height: 56px }
+    .brand span, .row .duration, .row .cover { display: none }
+    .title { gap: 16px; padding-bottom: 12px }
+    .title p, .title small, .quiet { font-size: 13px }
+    h1 { font-size: 24px }
+    .sleeve { padding-right: 22px }
+    .sleeve .cover { width: 78px }
+    .sleeve:before { width: 70px }
+    nav { gap: 0; justify-content: space-between; font-size: clamp(12px,3.5vw,14px) }
+    .row { gap: 9px; padding: 9px 8px }
+    footer.split { flex-direction: column; align-items: stretch; text-align: center; gap: 8px; padding: 10px 0 max(10px, env(safe-area-inset-bottom)) }
+    aside { padding: 16px }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>Easy Music<span>导入与订阅　 /　 导入预览</span></div>
+  <button class="quiet" id="reset">↻　重置演示</button>
+</header>
+<main>
+  <section id="playlist">
+    <div class="title">
+      <div class="sleeve"><div class="cover"></div></div>
+      <div><small>歌单导入</small><h1>午后歌单</h1><p>网易云音乐 · 8 首 · 示例数据</p></div>
+    </div>
+    <nav aria-label="按匹配结果筛选"></nav>
+    <div id="tracks"></div>
+    <footer class="split">
+      <div id="feedback" role="status"></div>
+      <button class="primary" id="enqueue"></button>
+    </footer>
+    <div class="receipt" hidden role="status"></div>
+  </section>
+  <aside aria-label="核对版本"></aside>
+</main>
+<script>
+  const tracks = [
+    ['晴天', '周杰伦', '叶惠美', '04:29', 'review'],
+    ['七里香', '周杰伦', '七里香', '04:59', 'ready'],
+    ['夏天的风', '温岚', '温式效应', '04:15', 'ready'],
+    ['忽然之间', '莫文蔚', '就是莫文蔚', '03:22', 'library'],
+    ['春风十里', '鹿先森乐队', '所有的酒，都不如你', '06:15', 'ready'],
+    ['那些年', '胡夏', '电影原声带', '06:12', 'library'],
+    ['富士山下', '陈奕迅', 'What’s Going On…', '04:19', 'ready'],
+    ['海岸线', '未知歌手', '未知专辑', '—', 'missing']
+  ].map(([title, artist, album, time, status], id) => ({
+    title, artist, album, time, status, id, selected: status === 'ready'
+  }));
+  const versions = [
+    {label: '录音室版', time: '04:29', source: '酷我 · MP3 320K', album: '叶惠美'},
+    {label: '现场版', time: '05:12', source: '网易云 · FLAC', album: '演唱会现场'}
+  ];
+  const labels = {all:'全部', ready:'可入队', library:'已在库', review:'待核对', missing:'未匹配'};
+  const get = selector => document.querySelector(selector);
+  const panel = get('aside');
+  const original = {...tracks[0]};
+  let filter = 'all';
+  let candidate = 0;
+  let submitted = false;
+  const narrow = matchMedia('(max-width: 980px)');
+
+  function showPanel(open) {
+    panel.classList.toggle('open', open);
+    get('#playlist').inert = open && narrow.matches;
+    get('header').inert = open && narrow.matches;
+    if (open && narrow.matches) get('#close').focus();
+  }
+  narrow.onchange = () => showPanel(false);
+  function closePanel() {
+    showPanel(false);
+    if (narrow.matches) (get('[data-track="0"]') || get('nav [aria-pressed=true]')).focus();
+  }
+  document.onkeydown = event => {
+    if (event.key === 'Escape') closePanel();
+  };
+
+  function renderPanel() {
+    panel.innerHTML = `
+      <div class="split"><h2>核对版本</h2><button class="quiet mobile" id="close">关闭</button></div>
+      <p>找到两个版本，时长相差 43 秒。</p>
+      <div class="album"><div class="cover"></div><div class="detail"><b>晴天</b><small>周杰伦 · 叶惠美</small></div><span class="duration">04:29</span></div>
+      <small>选择要加入队列的版本</small>
+      ${versions.map((item, index) => `
+        <button class="option" data-version="${index}" aria-pressed="${candidate === index}">
+          <span class="radio"></span><span class="detail"><b>${item.label}</b><small>${item.source}</small></span>
+          <span class="${index ? 'review' : 'ready'}">${item.time}</span>
+        </button>`).join('')}
+      <p id="hint"></p>
+      <div class="actions"><button class="quiet" id="skip">稍后处理</button><button class="primary" id="confirm">确认版本</button></div>`;
+    function select(index) {
+      candidate = index;
+      panel.querySelectorAll('.option').forEach((button, id) => button.setAttribute('aria-pressed', index === id));
+      get('#hint').textContent = index ? '所选现场版比原曲长 43 秒，将保留 Live 标识。' : '所选版本与原曲的专辑、时长一致。';
+    }
+    select(candidate);
+    panel.querySelectorAll('.option').forEach((button, index) => button.onclick = () => select(index));
+    get('#close').onclick = closePanel;
+    get('#skip').onclick = () => {
+      tracks[0] = {...original};
+      render('《晴天》留在待核对列表');
+      closePanel();
+    };
+    get('#confirm').onclick = () => {
+      const choice = versions[candidate];
+      Object.assign(tracks[0], {
+        status: 'ready', selected: true, album: choice.album, time: choice.time,
+        title: candidate ? '晴天 (Live)' : '晴天', version: choice.label
+      });
+      filter = 'all';
+      render(`已选择${choice.label}`);
+      closePanel();
+    };
+  }
+
+  function render(message = '') {
+    const selected = tracks.filter(track => track.selected);
+    const visible = key => tracks.filter(track => key === 'all' || key === track.status);
+    get('nav').innerHTML = Object.entries(labels).map(([key, label]) =>
+      `<button data-filter="${key}" aria-pressed="${filter === key}">${label} ${visible(key).length}</button>`).join('');
+    get('#tracks').innerHTML = visible(filter).map(track => {
+      const ready = track.status === 'ready';
+      const review = track.status === 'review';
+      const status = track.version || labels[track.status];
+      const mark = ready && track.selected ? 'checked' : ready ? '' : 'blank';
+      const tag = (review || ready) && !submitted ? 'button' : 'div';
+      const active = review && !submitted ? 'active' : '';
+      return `<${tag} class="row ${active}" data-track="${track.id}" ${ready && !submitted ? `aria-pressed="${track.selected}"` : ''}>
+        <span class="mark ${mark}" aria-hidden="true">${track.selected ? '✓' : ''}</span>
+        <span class="cover" style="--tint:${track.id * 51}deg"></span>
+        <span class="detail"><b>${track.title}</b><small>${track.artist} · ${track.album}</small></span>
+        <span class="duration">${track.time}</span><span class="state ${track.status}">${status}${active ? '　›' : ''}</span>
+      </${tag}>`;
+    }).join('') || '<p style="padding:24px 0">当前没有这类曲目</p>';
+    get('#feedback').textContent = message || `已选 ${selected.length} 首，共 ${tracks.length} 首`;
+    get('#enqueue').textContent = `加入下载队列（${selected.length}）`;
+    get('#enqueue').disabled = !selected.length;
+    if (submitted) {
+      get('footer').hidden = true;
+      get('nav').hidden = true;
+      get('.receipt').hidden = false;
+      get('.receipt').innerHTML = `已模拟入队 ${selected.length} 首，其余 ${tracks.length - selected.length} 首已跳过<p>${selected.map(track => track.title).join('、')}</p>`;
+      get('.receipt').scrollIntoView({block:'nearest'});
+    }
+  }
+  get('nav').onclick = event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    filter = button.dataset.filter;
+    render();
+    get('nav [aria-pressed=true]').focus();
+  };
+  get('#tracks').onclick = event => {
+    const row = event.target.closest('button');
+    if (!row) return;
+    const track = tracks[row.dataset.track];
+    if (track.status === 'review') {
+      showPanel(true);
+      if (!narrow.matches) get('.option[aria-pressed=true]').focus();
+      return;
+    }
+    track.selected = !track.selected;
+    render();
+    get(`[data-track="${track.id}"]`).focus({preventScroll:true});
+  };
+  get('#enqueue').onclick = () => {
+    submitted = true;
+    filter = 'all';
+    panel.hidden = true;
+    get('#playlist').style.gridColumn = '1 / -1';
+    render();
+  };
+  get('#reset').onclick = () => {
+    tracks[0] = {...original};
+    tracks.forEach(track => track.selected = track.status === 'ready');
+    filter = 'all';
+    candidate = 0;
+    submitted = false;
+    panel.hidden = false;
+    get('#playlist').style.gridColumn = '';
+    get('.receipt').hidden = true;
+    get('footer').hidden = false;
+    get('nav').hidden = false;
+    renderPanel();
+    render();
+  };
+  renderPanel();
+  render();
+</script>
+</body>
+</html>

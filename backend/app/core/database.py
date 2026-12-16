@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+from pathlib import Path
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase
+
+from app.core.config import settings
+
+Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
+DB_PATH = Path(settings.data_dir) / "easy_music.db"
+DATABASE_URL = f"sqlite+aiosqlite:///{DB_PATH.as_posix()}"
+
+engine = create_async_engine(
+    DATABASE_URL,
+    echo=False,
+    connect_args={"check_same_thread": False},
+)
+
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+async def init_db() -> None:
+    from sqlalchemy import text
+    from app.models import db_models  # noqa: F401
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        # Safe additive schema migrations for existing SQLite databases (#03/#04)
+        cols = (await conn.execute(text("PRAGMA table_info(playlist_monitors)"))).fetchall()
+        col_names = {c[1] for c in cols}
+        if "baseline_initialized" not in col_names:
+            await conn.execute(text("ALTER TABLE playlist_monitors ADD COLUMN baseline_initialized BOOLEAN DEFAULT 0"))
+            # Mark existing monitors with non-empty known_track_ids_json as initialized
+            await conn.execute(
+                text(
+                    "UPDATE playlist_monitors SET baseline_initialized = 1 "
+                    "WHERE known_track_ids_json IS NOT NULL AND known_track_ids_json != '[]' AND known_track_ids_json != ''"
+                )
+            )
+        if "pending_tracks_json" not in col_names:
+            await conn.execute(text("ALTER TABLE playlist_monitors ADD COLUMN pending_tracks_json TEXT DEFAULT '[]'"))
+
+
+async def get_db():
+    async with AsyncSessionLocal() as session:
+        yield session

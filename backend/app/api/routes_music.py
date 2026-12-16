@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import json
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy import desc, select
+
+from app.core.auth import require_auth
+from app.core.database import AsyncSessionLocal
+from app.core.network import create_http_client
+from app.models.db_models import LibraryTrack, ParseBatch, ParseBatchItem, PlaylistMonitor
+from app.models.schemas import (
+    MonitorCreateRequest,
+    ParseResearchItemRequest,
+    ParseSelectVersionRequest,
+    ParseSubmitRequest,
+    ParseTextRequest,
+    ParseUrlRequest,
+)
+from app.providers.registry import registry
+from app.services.lrclib import fetch_lrclib_lyric
+from app.services.matcher import build_norm_key, evaluate_candidates
+from app.services.parser import (
+    get_parse_batch,
+    parse_any_url,
+    preview_text,
+    preview_url,
+    research_batch_item,
+    select_item_version,
+    submit_batch_items,
+    sync_monitor,
+)
+from app.services.recommend import (
+    dismiss_recommendation,
+    get_daily_recommendations,
+    refresh_daily_recommendations,
+    undo_dismiss_recommendation,
+)
+
+router = APIRouter(prefix="/api", tags=["music"])
+
+
+# ---------------- Search & Metadata ----------------
+@router.get("/search", dependencies=[Depends(require_auth)])
+async def search_music(
+    q: str = Query(..., min_length=1),
+    source: str = Query(default="kw"),
+    kind: str = Query(default="song"),  # song | artist | album
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+):
+    provider = registry.get(source)
+    if not provider or not registry.is_enabled(source):
+        # Fallback to first enabled provider
+        enabled = registry.enabled_providers()
+        if not enabled:
+            raise HTTPException(status_code=503, detail="当前无已启用的音源")
+        provider = enabled[0]
+
+    try:
+        if kind == "artist":
+            items, total = await provider.search_artists(q, page=page, page_size=page_size)
+            has_more = (page * page_size) < total
+            return {"source": provider.name, "kind": kind, "total": total, "has_more": has_more, "items": [i.model_dump() for i in items]}
+        if kind == "album":
+            items, total = await provider.search_albums(q, page=page, page_size=page_size)
+            has_more = (page * page_size) < total
+            return {"source": provider.name, "kind": kind, "total": total, "has_more": has_more, "items": [i.model_dump() for i in items]}
+
+        songs, total = await provider.search_songs(q, page=page, page_size=page_size)
+        has_more = (page * page_size) < total
+        # Mark tracks already in local library
+        async with AsyncSessionLocal() as session:
+            lib_rows = (await session.execute(select(LibraryTrack.norm_key, LibraryTrack.id))).all()
+            lib_map = {nk: lid for nk, lid in lib_rows if nk}
+
+        out = []
+        for s in songs:
+            nk = build_norm_key(s.title, s.artist, s.version_tag, s.artists)
+            if nk in lib_map:
+                s.in_library = True
+                s.library_track_id = lib_map[nk]
+            out.append(s.model_dump())
+        return {"source": provider.name, "kind": "song", "total": total, "has_more": has_more, "items": out}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"{provider.display_name}搜索失败: {exc}")
+
+
+@router.get("/search/tips", dependencies=[Depends(require_auth)])
+async def search_tips(q: str = Query(..., min_length=1), source: str = Query(default="kw")):
+    provider = registry.get(source) or registry.kw
+    return {"tips": await provider.search_tips(q)}
+
+
+@router.get("/artist/{source}/{artist_id}", dependencies=[Depends(require_auth)])
+async def artist_detail(source: str, artist_id: str):
+    p = registry.get(source)
+    if not p:
+        raise HTTPException(status_code=404, detail="未知音源")
+    songs = await p.get_artist_songs(artist_id, page=1, page_size=50)
+    albums = await p.get_artist_albums(artist_id)
+    return {
+        "source": source,
+        "artist_id": artist_id,
+        "songs": [s.model_dump() for s in songs],
+        "albums": [a.model_dump() for a in albums],
+    }
+
+
+@router.get("/album/{source}/{album_id}", dependencies=[Depends(require_auth)])
+async def album_detail(source: str, album_id: str):
+    p = registry.get(source)
+    if not p:
+        raise HTTPException(status_code=404, detail="未知音源")
+    album, tracks = await p.get_album_detail(album_id)
+    if not album:
+        raise HTTPException(status_code=404, detail="未找到专辑")
+    return {"album": album.model_dump(), "tracks": [t.model_dump() for t in tracks]}
+
+
+@router.get("/lyric/{source}/{song_id}", dependencies=[Depends(require_auth)])
+async def get_song_lyric(source: str, song_id: str, title: str = "", artist: str = ""):
+    p = registry.get(source)
+    lrc = ""
+    if p:
+        try:
+            lrc = await p.get_lyric(song_id)
+        except Exception:
+            lrc = ""
+    if not lrc and title and source != "kw" and registry.is_enabled("kw"):
+        try:
+            found, _ = await registry.kw.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
+            dec = evaluate_candidates(title, artist, "", 0, "", found, requested_quality="auto")
+            if dec.selected and dec.selected.title_exact and dec.selected.artist_exact:
+                lrc = await registry.kw.get_lyric(dec.selected.track.song_id)
+        except Exception:
+            pass
+    if not lrc and title:
+        lrc = await fetch_lrclib_lyric(title, artist)
+    return {"lyric": lrc}
+
+
+@router.get("/stream/{source}/{song_id}", dependencies=[Depends(require_auth)])
+async def proxy_online_stream(
+    source: str,
+    song_id: str,
+    request: Request,
+    quality: str = Query(default="320k"),
+    title: str = Query(default=""),
+    artist: str = Query(default=""),
+    duration_ms: int = Query(default=0),
+):
+    """Stream online preview audio through backend using unified proxy client & verified fallback (#07, #10)."""
+    p = registry.get(source)
+    stream_res = None
+    if p and registry.is_enabled(source):
+        try:
+            stream_res = await p.get_stream_url(song_id, quality=quality)
+        except Exception:
+            stream_res = None
+
+    # Auto-fallback to Kuwo using matcher verification instead of blind found[0] (#07)
+    if (not stream_res or stream_res.is_trial) and title and source != "kw" and registry.is_enabled("kw"):
+        try:
+            found, _ = await registry.kw.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
+            dec = evaluate_candidates(title, artist, "", duration_ms, "", found, requested_quality="auto")
+            if dec.selected and dec.selected.title_exact and dec.selected.artist_exact:
+                alt = await registry.kw.get_stream_url(dec.selected.track.song_id, quality="320k")
+                if alt and alt.url:
+                    stream_res = alt
+        except Exception:
+            pass
+
+    if not stream_res or not stream_res.url:
+        raise HTTPException(status_code=404, detail="当前曲目暂无法获取试听直链")
+
+    req_headers = dict(stream_res.headers or {})
+    if "range" in request.headers:
+        req_headers["Range"] = request.headers["range"]
+
+    is_ov = (stream_res.resolved_source or source) == "ytmusic"
+    client = await create_http_client(
+        overseas=is_ov,
+        url_hint=stream_res.url,
+        timeout=httpx.Timeout(15.0, read=60.0),
+        headers=req_headers,
+    )
+    upstream = await client.send(client.build_request("GET", stream_res.url, headers=req_headers), stream=True)
+
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "X-Resolved-Source": stream_res.resolved_source or source,
+        "X-Is-Trial": "true" if stream_res.is_trial else "false",
+    }
+    for h in ("content-length", "content-range", "content-type"):
+        if h in upstream.headers:
+            resp_headers[h] = upstream.headers[h]
+    resp_headers.setdefault("content-type", "audio/flac" if stream_res.audio_format == "flac" else "audio/mpeg")
+
+    async def body_iter():
+        try:
+            async for chunk in upstream.aiter_bytes(32768):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=resp_headers)
+
+
+# ---------------- Daily Recommendations ----------------
+@router.get("/recommend/daily", dependencies=[Depends(require_auth)])
+async def daily_recommend(batch_no: Optional[int] = Query(default=None)):
+    return await get_daily_recommendations(batch_no=batch_no)
+
+
+@router.post("/recommend/refresh", dependencies=[Depends(require_auth)])
+async def daily_recommend_refresh(mode: Optional[str] = Query(default=None)):
+    return await refresh_daily_recommendations(mode=mode)
+
+
+@router.post("/recommend/{rec_id}/dismiss", dependencies=[Depends(require_auth)])
+async def daily_recommend_dismiss(rec_id: int):
+    return await dismiss_recommendation(rec_id)
+
+
+@router.post("/recommend/{rec_id}/undo-dismiss", dependencies=[Depends(require_auth)])
+async def daily_recommend_undo_dismiss(rec_id: int):
+    return await undo_dismiss_recommendation(rec_id)
+
+
+# ---------------- Import Preview & Version Picker (§5.4) ----------------
+@router.post("/parse/url", dependencies=[Depends(require_auth)])
+async def parse_playlist_url(payload: ParseUrlRequest):
+    try:
+        return await preview_url(payload.url.strip(), quality=payload.quality, allow_fallback=payload.allow_fallback)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"解析失败: {exc}")
+
+
+@router.post("/parse/text", dependencies=[Depends(require_auth)])
+async def parse_playlist_text(payload: ParseTextRequest):
+    try:
+        return await preview_text(
+            payload.text, name=payload.name, quality=payload.quality, allow_fallback=payload.allow_fallback
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/parse/{batch_id}", dependencies=[Depends(require_auth)])
+async def get_batch(batch_id: str):
+    try:
+        return await get_parse_batch(batch_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/parse/{batch_id}/select-version", dependencies=[Depends(require_auth)])
+async def select_version(batch_id: str, payload: ParseSelectVersionRequest):
+    try:
+        item = await select_item_version(batch_id, payload.item_id, payload.candidate_index, payload.checked)
+        batch = await get_parse_batch(batch_id)
+        return {"item": item, "counts": batch["counts"]}
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/parse/{batch_id}/research", dependencies=[Depends(require_auth)])
+async def research_item(batch_id: str, payload: ParseResearchItemRequest):
+    try:
+        item = await research_batch_item(batch_id, payload.item_id, payload.title, payload.artist)
+        batch = await get_parse_batch(batch_id)
+        return {"item": item, "counts": batch["counts"]}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/parse/{batch_id}/submit", dependencies=[Depends(require_auth)])
+async def submit_batch(batch_id: str, payload: ParseSubmitRequest):
+    try:
+        return await submit_batch_items(batch_id, payload.item_ids, quality=payload.quality)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------------- Playlist Monitors ----------------
+@router.get("/monitors", dependencies=[Depends(require_auth)])
+async def list_monitors():
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(select(PlaylistMonitor).order_by(desc(PlaylistMonitor.id)))).scalars().all()
+    return {
+        "items": [
+            {
+                "id": m.id,
+                "name": m.name,
+                "url": m.url,
+                "source": m.source,
+                "quality": m.quality,
+                "cross_source_fallback": m.cross_source_fallback,
+                "enabled": m.enabled,
+                "interval_minutes": m.interval_minutes,
+                "track_count": m.track_count,
+                "last_new_count": m.last_new_count,
+                "last_review_count": m.last_review_count,
+                "last_synced_at": m.last_synced_at.isoformat() if m.last_synced_at else None,
+                "last_message": m.last_message,
+            }
+            for m in rows
+        ]
+    }
+
+
+@router.post("/monitors", dependencies=[Depends(require_auth)])
+async def create_monitor(payload: MonitorCreateRequest):
+    """Create playlist subscription using unified parse_any_url & baseline_initialized (#03)."""
+    url_clean = payload.url.strip()
+    source = "auto"
+    known_ids: list[str] = []
+    name = payload.name.strip()
+    baseline_ok = False
+    init_err = ""
+
+    # 1. If preview batch matches URL, reuse ALL original track IDs for baseline (#03)
+    if payload.batch_id:
+        async with AsyncSessionLocal() as session:
+            batch = await session.get(ParseBatch, payload.batch_id)
+            if batch and batch.origin_url.strip() == url_clean:
+                b_items = (
+                    await session.execute(select(ParseBatchItem).where(ParseBatchItem.batch_id == payload.batch_id))
+                ).scalars().all()
+                source = batch.source
+                name = name or batch.name
+                known_ids = [f"{it.orig_source}:{it.orig_song_id}" for it in b_items if it.orig_song_id]
+                baseline_ok = True
+
+    # 2. Otherwise parse via unified parse_any_url (handles Spotify + all enabled providers!)
+    if not baseline_ok:
+        try:
+            parsed = await parse_any_url(url_clean)
+            source = parsed.source
+            name = name or parsed.name
+            known_ids = [f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id]
+            baseline_ok = True
+        except Exception as exc:
+            init_err = str(exc)
+            baseline_ok = False
+
+    if payload.sync_mode == "import_selected" and payload.batch_id and payload.selected_item_ids:
+        await submit_batch_items(payload.batch_id, payload.selected_item_ids, quality=payload.quality)
+
+    async with AsyncSessionLocal() as session:
+        mon = PlaylistMonitor(
+            name=name or "歌单订阅",
+            url=url_clean,
+            source=source,
+            quality=payload.quality,
+            cross_source_fallback=payload.cross_source_fallback,
+            enabled=baseline_ok,  # Keep paused if initial baseline parse failed (#03)
+            interval_minutes=max(15, payload.interval_minutes),
+            known_track_ids_json=json.dumps(known_ids, ensure_ascii=False),
+            pending_tracks_json="[]",
+            baseline_initialized=baseline_ok,
+            track_count=len(known_ids),
+            last_message=(
+                f"初始化基准失败（已暂停）：{init_err}"
+                if not baseline_ok
+                else ("已保存订阅并建立基准，仅同步今后新增" if payload.sync_mode == "future_only" else "已保存订阅并导入所选曲目")
+            ),
+        )
+        session.add(mon)
+        await session.commit()
+        await session.refresh(mon)
+        return {"id": mon.id, "name": mon.name, "baseline_initialized": baseline_ok, "track_count": len(known_ids)}
+
+
+@router.post("/monitors/{monitor_id}/toggle", dependencies=[Depends(require_auth)])
+async def toggle_monitor(monitor_id: int):
+    async with AsyncSessionLocal() as session:
+        mon = await session.get(PlaylistMonitor, monitor_id)
+        if not mon:
+            raise HTTPException(status_code=404, detail="订阅不存在")
+        mon.enabled = not mon.enabled
+        await session.commit()
+        return {"id": mon.id, "enabled": mon.enabled}
+
+
+@router.post("/monitors/{monitor_id}/sync", dependencies=[Depends(require_auth)])
+async def trigger_monitor_sync(monitor_id: int):
+    try:
+        return await sync_monitor(monitor_id)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/monitors/{monitor_id}", dependencies=[Depends(require_auth)])
+async def delete_monitor(monitor_id: int):
+    async with AsyncSessionLocal() as session:
+        mon = await session.get(PlaylistMonitor, monitor_id)
+        if mon:
+            await session.delete(mon)
+            await session.commit()
+    return {"ok": True}
