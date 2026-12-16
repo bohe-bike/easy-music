@@ -389,7 +389,13 @@ async def confirm_task_candidate(task_id: int, candidate_index: int = Query(defa
             task.cover_url = tr["cover_url"]
         if tr.get("duration_ms"):
             task.duration_ms = tr["duration_ms"]
-        task.quality = chosen.get("chosen_quality") or task.quality
+        raw_q = str(chosen.get("chosen_quality") or "").lower().strip()
+        if raw_q in ("flac", "320k", "128k", "auto"):
+            task.quality = raw_q
+        elif raw_q in ("wav", "ape", "alac"):
+            task.quality = "flac"
+        elif raw_q:
+            task.quality = "auto"
         ver = chosen.get("version_tag") or ""
         task.version_tag = "" if ver in ("录音室版", "原版") else ver
         task.status = "waiting"

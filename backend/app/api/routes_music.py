@@ -287,7 +287,13 @@ async def select_version(batch_id: str, payload: ParseSelectVersionRequest):
 @router.post("/parse/{batch_id}/research", dependencies=[Depends(require_auth)])
 async def research_item(batch_id: str, payload: ParseResearchItemRequest):
     try:
-        item = await research_batch_item(batch_id, payload.item_id, payload.title, payload.artist)
+        item = await research_batch_item(
+            batch_id,
+            payload.item_id,
+            payload.title,
+            payload.artist,
+            allow_fallback_once=payload.allow_fallback_once,
+        )
         batch = await get_parse_batch(batch_id)
         return {"item": item, "counts": batch["counts"]}
     except KeyError as exc:
@@ -366,9 +372,12 @@ async def create_monitor(payload: MonitorCreateRequest):
             source = parsed.source
             name = name or parsed.name
             known_ids = list(dict.fromkeys(f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id))
-            if known_ids:
+            if known_ids and parsed.is_complete:
                 baseline_ok = True
                 init_err = ""
+            elif known_ids and not parsed.is_complete:
+                baseline_ok = False
+                init_err = parsed.incomplete_reason or "歌单清单可能未完整拉取，暂未建立基准"
             else:
                 baseline_ok = False
                 init_err = "歌单解析结果为空，暂未建立基准（请确认歌单非空后手动同步）"

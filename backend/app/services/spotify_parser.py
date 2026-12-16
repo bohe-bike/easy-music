@@ -95,4 +95,30 @@ async def parse_spotify_url(url: str) -> Optional[PlaylistParseResult]:
                 )
             )
 
-    return PlaylistParseResult(name=name, source="spotify", cover_url=cover_url, tracks=tracks)
+    expected_total = 0
+    if kind != "track":
+        raw_total = entity.get("trackCount") or (entity.get("tracks") or {}).get("totalCount") or 0
+        try:
+            expected_total = int(raw_total)
+        except Exception:
+            expected_total = 0
+
+    is_complete = True
+    incomplete_reason = ""
+    if kind != "track":
+        if expected_total > 0 and len(tracks) < expected_total:
+            is_complete = False
+            incomplete_reason = f"Spotify 清单仅获取到 {len(tracks)}/{expected_total} 首（可能被截断）"
+        elif kind == "playlist" and len(tracks) >= 100:
+            is_complete = False
+            incomplete_reason = "Spotify 公开 Embed 最多返回前 100 首，无法确认长歌单完整性"
+
+    return PlaylistParseResult(
+        name=name,
+        source="spotify",
+        cover_url=cover_url,
+        tracks=tracks,
+        is_complete=is_complete,
+        expected_total=expected_total or len(tracks),
+        incomplete_reason=incomplete_reason,
+    )

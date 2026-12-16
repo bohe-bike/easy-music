@@ -14,6 +14,7 @@ export interface PlayableTrack {
   source?: string;
   song_id?: string;
   quality?: string;
+  version_tag?: string;
   is_favorite?: boolean;
 }
 
@@ -99,6 +100,7 @@ export const usePlayerStore = defineStore("player", () => {
       title: tr.title,
       artist: tr.artist,
       duration_ms: String(tr.duration_ms || 0),
+      version_tag: tr.version_tag || "",
     });
     return api.withTokenQuery(`/api/stream/${tr.source || "kw"}/${tr.song_id}?${qs.toString()}`);
   }
@@ -115,6 +117,7 @@ export const usePlayerStore = defineStore("player", () => {
           title: tr.title,
           artist: tr.artist,
           duration_ms: String(tr.duration_ms || 0),
+          version_tag: tr.version_tag || "",
         });
         res = await api.get(`/api/lyric/${tr.source || "kw"}/${tr.song_id}?${qs.toString()}`);
       }

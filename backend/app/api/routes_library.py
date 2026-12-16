@@ -77,7 +77,10 @@ async def list_library_tracks(
     async with AsyncSessionLocal() as session:
         stmt = select(LibraryTrack).order_by(desc(LibraryTrack.updated_at))
         if missing_lyric:
-            stmt = stmt.where(LibraryTrack.has_lyric == False)  # noqa: E712
+            stmt = stmt.where(
+                LibraryTrack.has_lyric == False,  # noqa: E712
+                LibraryTrack.is_offline == False,  # noqa: E712
+            )
         if favorites_only:
             stmt = stmt.where(LibraryTrack.is_favorite == True)  # noqa: E712
         if artist:

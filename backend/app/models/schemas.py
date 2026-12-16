@@ -98,6 +98,7 @@ class ParseResearchItemRequest(BaseModel):
     item_id: str
     title: str
     artist: str = ""
+    allow_fallback_once: Optional[bool] = None
 
 
 class ParseSubmitRequest(BaseModel):

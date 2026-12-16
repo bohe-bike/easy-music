@@ -22,6 +22,9 @@ class PlaylistParseResult:
     source: str
     cover_url: str = ""
     tracks: list[TrackItem] = field(default_factory=list)
+    is_complete: bool = True
+    expected_total: int = 0
+    incomplete_reason: str = ""
 
 
 class MusicProvider(ABC):

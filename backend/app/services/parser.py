@@ -279,7 +279,7 @@ async def preview_url(
     parsed = await parse_any_url(url)
     if not parsed.tracks:
         raise ValueError("链接解析成功但歌单曲目为空")
-    return await _create_batch_from_tracks(
+    result = await _create_batch_from_tracks(
         kind="url",
         source=parsed.source,
         name=parsed.name,
@@ -289,6 +289,10 @@ async def preview_url(
         quality=eff_q,
         allow_fallback=eff_fb,
     )
+    result["is_complete"] = bool(parsed.is_complete)
+    result["expected_total"] = int(parsed.expected_total or len(parsed.tracks))
+    result["incomplete_reason"] = parsed.incomplete_reason or ""
+    return result
 
 
 def _parse_text_lines(text: str) -> list[TrackItem]:
@@ -397,8 +401,14 @@ async def select_item_version(batch_id: str, item_id: str, candidate_index: Opti
         return _batch_item_to_dict(item)
 
 
-async def research_batch_item(batch_id: str, item_id: str, title: str, artist: str = "") -> dict[str, Any]:
-    """Edit title/artist of an unmatched/review item and re-search respecting user fallback pref (#06)."""
+async def research_batch_item(
+    batch_id: str,
+    item_id: str,
+    title: str,
+    artist: str = "",
+    allow_fallback_once: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Edit title/artist of an unmatched/review item and re-search respecting batch fallback pref (or one-time override) (#06)."""
     async with AsyncSessionLocal() as session:
         batch = await session.get(ParseBatch, batch_id)
         item = await session.get(ParseBatchItem, item_id)
@@ -409,6 +419,7 @@ async def research_batch_item(batch_id: str, item_id: str, title: str, artist: s
         batch_quality = batch.quality
         batch_allow_fb = bool(batch.allow_fallback)
 
+    eff_allow_fb = batch_allow_fb if allow_fallback_once is None else bool(allow_fallback_once)
     clean_title = title.strip()
     clean_artist = artist.strip()
     ver = extract_version_tag(clean_title)
@@ -421,7 +432,7 @@ async def research_batch_item(batch_id: str, item_id: str, title: str, artist: s
         duration_ms=item.orig_duration_ms,
         version_tag=ver,
     )
-    matched = await _match_track_item(tr, lib_by_key, quality=batch_quality, allow_fallback=batch_allow_fb)
+    matched = await _match_track_item(tr, lib_by_key, quality=batch_quality, allow_fallback=eff_allow_fb)
 
     async with AsyncSessionLocal() as session:
         db_item = await session.get(ParseBatchItem, item_id)
@@ -501,6 +512,10 @@ async def submit_batch_items(batch_id: str, item_ids: list[str], quality: Option
             quality=task_quality,
             version_tag=ver_tag,
             allow_fallback=eff_fb,
+            extra={
+                "origin_source": item.orig_source or track_dict["source"],
+                "origin_song_id": item.orig_song_id or track_dict["song_id"],
+            },
         )
         task, is_new = await download_manager.enqueue(req)
         task_ids.append(task.id)
@@ -537,14 +552,21 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
 
         # If baseline was never established (e.g. migrated monitor or prior parse error), build baseline ONLY (#03)
         if not baseline_ok:
-            if not current_ids:
+            if not current_ids or not parsed.is_complete:
+                msg = parsed.incomplete_reason if (current_ids and not parsed.is_complete) else "拉取到空歌单，暂未建立基准，请稍后重试"
                 async with AsyncSessionLocal() as session:
                     mon = await session.get(PlaylistMonitor, monitor_id)
                     if mon:
                         mon.last_synced_at = datetime.utcnow()
-                        mon.last_message = "拉取到空歌单，暂未建立基准，请稍后重试"
+                        mon.last_message = msg
                         await session.commit()
-                return {"track_count": 0, "new_enqueued": 0, "needs_review": 0, "baseline_established": False}
+                return {
+                    "track_count": len(current_ids),
+                    "new_enqueued": 0,
+                    "needs_review": 0,
+                    "baseline_established": False,
+                    "message": msg,
+                }
 
             async with AsyncSessionLocal() as session:
                 mon = await session.get(PlaylistMonitor, monitor_id)
@@ -620,6 +642,10 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
                             quality=quality,
                             version_tag=ver_tag,
                             allow_fallback=allow_fb,
+                            extra={
+                                "origin_source": tr.source,
+                                "origin_song_id": tr.song_id,
+                            },
                         )
                     )
                     if is_new:

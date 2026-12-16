@@ -80,8 +80,11 @@ class DurationMismatchError(Exception):
 
 
 def task_to_dict(t: DownloadTask) -> dict[str, Any]:
+    extra = json.loads(t.extra_json or "{}")
     return {
         "id": t.id,
+        "origin_source": extra.get("origin_source") or t.source,
+        "origin_song_id": extra.get("origin_song_id") or t.song_id,
         "source": t.source,
         "resolved_source": t.resolved_source or t.source,
         "song_id": t.song_id,

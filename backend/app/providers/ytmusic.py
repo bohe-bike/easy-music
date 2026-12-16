@@ -228,15 +228,30 @@ class YouTubeMusicProvider(MusicProvider):
     async def get_artist_songs(self, artist_id: str, page: int = 1, page_size: int = 50) -> list[TrackItem]:
         pinfo = await get_overseas_proxy_info()
         proxy, direct = pinfo["effective_url"], pinfo["mode"] == "direct"
+        want = max(100, page * page_size)
 
         def _do():
             ytm = self._build_ytmusic(proxy, direct=direct)
-            return ytm.get_artist(artist_id)
+            data = ytm.get_artist(artist_id) or {}
+            songs_section = data.get("songs") or {}
+            browse_id = str(songs_section.get("browseId") or "").strip()
+            if browse_id:
+                try:
+                    pl = ytm.get_playlist(browse_id, limit=want)
+                    if pl and pl.get("tracks"):
+                        return pl.get("tracks") or []
+                except Exception:
+                    pass
+            return songs_section.get("results") or []
 
-        data = await asyncio.to_thread(_do)
-        songs_section = (data or {}).get("songs") or {}
-        results = songs_section.get("results") or []
-        tracks = [t for r in results if (t := self._row_to_track(r)) is not None]
+        results = await asyncio.to_thread(_do)
+        seen: set[str] = set()
+        tracks: list[TrackItem] = []
+        for r in results:
+            t = self._row_to_track(r)
+            if t and t.song_id not in seen:
+                seen.add(t.song_id)
+                tracks.append(t)
         start = max(0, (page - 1) * page_size)
         return tracks[start : start + page_size]
 
