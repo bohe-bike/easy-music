@@ -90,6 +90,8 @@ class LibraryTrack(Base):
     origin_song_id: Mapped[str] = mapped_column(String(128), default="")
     scan_status: Mapped[str] = mapped_column(String(32), default="ok")  # ok | untagged | unreadable
     is_favorite: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Paths that disappeared in a partial/incomplete mount are kept and marked offline (#P0-01)
+    is_offline: Mapped[bool] = mapped_column(Boolean, default=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

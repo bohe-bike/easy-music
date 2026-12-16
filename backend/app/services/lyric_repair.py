@@ -35,7 +35,10 @@ _jobs: dict[str, LyricRepairJob] = {}
 
 async def preview_lyric_repair(overwrite_existing: bool = False) -> dict[str, Any]:
     async with AsyncSessionLocal() as session:
-        query = select(LibraryTrack).where(LibraryTrack.scan_status != "unreadable")
+        query = select(LibraryTrack).where(
+            LibraryTrack.scan_status != "unreadable",
+            LibraryTrack.is_offline == False,  # noqa: E712
+        )
         if not overwrite_existing:
             query = query.where(LibraryTrack.has_lyric == False)  # noqa: E712
         tracks = (await session.execute(query.order_by(LibraryTrack.artist, LibraryTrack.title))).scalars().all()
@@ -101,7 +104,10 @@ async def _run_repair(
     music_root = Path(settings.music_dir)
     try:
         async with AsyncSessionLocal() as session:
-            q = select(LibraryTrack).where(LibraryTrack.scan_status != "unreadable")
+            q = select(LibraryTrack).where(
+                LibraryTrack.scan_status != "unreadable",
+                LibraryTrack.is_offline == False,  # noqa: E712
+            )
             if track_ids:
                 q = q.where(LibraryTrack.id.in_(track_ids))
             elif not overwrite_existing:

@@ -48,6 +48,12 @@ async def init_db() -> None:
         if "pending_tracks_json" not in col_names:
             await conn.execute(text("ALTER TABLE playlist_monitors ADD COLUMN pending_tracks_json TEXT DEFAULT '[]'"))
 
+        # Safe additive migration for partial-mount offline preservation (#P0-01)
+        lib_cols = (await conn.execute(text("PRAGMA table_info(library_tracks)"))).fetchall()
+        lib_col_names = {c[1] for c in lib_cols}
+        if "is_offline" not in lib_col_names:
+            await conn.execute(text("ALTER TABLE library_tracks ADD COLUMN is_offline BOOLEAN DEFAULT 0"))
+
 
 async def get_db():
     async with AsyncSessionLocal() as session:

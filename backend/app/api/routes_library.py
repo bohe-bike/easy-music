@@ -52,6 +52,7 @@ def _lib_track_to_dict(t: LibraryTrack) -> dict:
         "origin_song_id": t.origin_song_id,
         "scan_status": t.scan_status,
         "is_favorite": t.is_favorite,
+        "is_offline": t.is_offline,
         "cover_url": f"/api/library/{t.id}/cover" if t.has_cover else "",
     }
 

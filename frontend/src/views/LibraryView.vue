@@ -6,6 +6,7 @@
         <h1 class="text-xl font-bold">音乐库与工具</h1>
         <p class="text-xs mt-0.5" style="color: var(--text-secondary)">
           共 {{ stats.total_tracks }} 首本地曲目 · {{ stats.total_artists }} 位歌手 · 缺歌词 {{ stats.missing_lyrics }} 首
+          <span v-if="stats.offline > 0" style="color: var(--danger)"> · 离线 {{ stats.offline }} 首</span>
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
@@ -36,6 +37,15 @@
       style="border-color: var(--danger); color: var(--danger)"
     >
       音乐目录不可读（{{ stats.directories.music.path }}），请检查 Docker 挂载与 PUID/PGID 权限。
+    </div>
+
+    <!-- Read-only Directory Warning: browsing/playback still work, writes are restricted -->
+    <div
+      v-if="stats.directories?.music && stats.directories.music.readable && !stats.directories.music.writable"
+      class="panel p-4 text-sm"
+      style="border-color: var(--amber); color: var(--amber)"
+    >
+      音乐目录为只读（{{ stats.directories.music.path }}），可浏览和播放已有曲目，但下载入库、歌词补全和洗版等写入操作将受限。
     </div>
 
     <!-- Migration Preview Banner -->
@@ -120,6 +130,13 @@
             <span class="text-sm font-semibold truncate">{{ tr.title }}</span>
             <span class="px-1.5 py-0.5 rounded text-[10px]" style="background: var(--bg-elevated); color: var(--text-secondary)">
               {{ (tr.audio_format || "").toUpperCase() }}
+            </span>
+            <span
+              v-if="tr.is_offline"
+              class="px-1.5 py-0.5 rounded text-[10px]"
+              style="background: var(--danger); color: #fff"
+            >
+              离线
             </span>
             <span
               v-if="!tr.has_lyric"
@@ -407,11 +424,25 @@ function toPlayable(tr: any): PlayableTrack {
 }
 
 function playLocal(index: number) {
-  player.playAll(tracks.value.map(toPlayable), index);
+  const clicked = tracks.value[index];
+  if (clicked?.is_offline) {
+    app.notify("该曲目当前处于离线状态，请检查音乐目录挂载后重新扫描", "error");
+    return;
+  }
+  const online = tracks.value.filter((t) => !t.is_offline);
+  const targetIdx = online.findIndex((t) => t.id === clicked?.id);
+  if (targetIdx >= 0) {
+    player.playAll(online.map(toPlayable), targetIdx);
+  }
 }
 
 function playAllLocal() {
-  if (tracks.value.length) playLocal(0);
+  const online = tracks.value.filter((t) => !t.is_offline);
+  if (!online.length) {
+    app.notify("当前列表没有可播放的在线曲目", "error");
+    return;
+  }
+  player.playAll(online.map(toPlayable), 0);
 }
 
 async function toggleFav(tr: any) {

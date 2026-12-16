@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from mutagen import File as MutagenFile
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 
 from app.core.config import check_directories, settings
 from app.core.database import AsyncSessionLocal
@@ -131,6 +131,19 @@ async def scan_music_library() -> dict[str, Any]:
     dirs = check_directories()
     if not dirs["music"]["exists"] or not dirs["music"]["readable"]:
         scan_state.error = f"音乐目录不可读: {dirs['music'].get('error') or settings.music_dir}"
+        # Preserve all indexed metadata; only mark records offline while the mount is unavailable.
+        try:
+            async with AsyncSessionLocal() as session:
+                rows = (await session.execute(select(LibraryTrack))).scalars().all()
+                changed = False
+                for row in rows:
+                    if not row.is_offline:
+                        row.is_offline = True
+                        changed = True
+                if changed:
+                    await session.commit()
+        except Exception:
+            pass
         return {"status": "mount_error", "error": scan_state.error}
 
     scan_state = ScanState(running=True)
@@ -156,8 +169,13 @@ async def scan_music_library() -> dict[str, Any]:
             seen_paths: set[str] = set()
 
             for idx, (full_path, rel_path) in enumerate(files, start=1):
+                try:
+                    st = full_path.stat()
+                except OSError:
+                    scan_state.unreadable += 1
+                    scan_state.processed = idx
+                    continue
                 seen_paths.add(rel_path)
-                st = full_path.stat()
                 existing = existing_map.get(rel_path)
                 if existing and existing.file_size == st.st_size and abs(existing.mtime - st.st_mtime) < 0.5:
                     # Also refresh lrc presence quickly
@@ -166,6 +184,7 @@ async def scan_music_library() -> dict[str, Any]:
                     if existing.has_lyric != has_lrc:
                         existing.has_lyric = has_lrc
                         existing.lyric_path = lrc_file.relative_to(music_root).as_posix() if has_lrc else ""
+                    existing.is_offline = False
                     scan_state.processed = idx
                     continue
 
@@ -179,6 +198,7 @@ async def scan_music_library() -> dict[str, Any]:
                 else:
                     for k, v in meta.items():
                         setattr(existing, k, v)
+                    existing.is_offline = False
                     scan_state.updated += 1
 
                 scan_state.processed = idx
@@ -189,11 +209,14 @@ async def scan_music_library() -> dict[str, Any]:
                         {"running": True, "discovered": scan_state.discovered, "processed": scan_state.processed},
                     )
 
-            # Remove stale entries ONLY if files were actually deleted (not empty-mount glitch)
-            if files or not existing_map:
-                stale_paths = [p for p in existing_map.keys() if p not in seen_paths]
-                if stale_paths:
-                    await session.execute(delete(LibraryTrack).where(LibraryTrack.rel_path.in_(stale_paths)))
+            # Mark unseen paths offline instead of deleting them (#P0-01).
+            # This preserves favorites, origin source/song id and other user data across
+            # incomplete mounts; a later scan reuses the same row when the file returns.
+            stale_paths = [p for p in existing_map.keys() if p not in seen_paths]
+            for rel_path in stale_paths:
+                row = existing_map[rel_path]
+                if not row.is_offline:
+                    row.is_offline = True
 
             await session.commit()
     except Exception as exc:
@@ -247,6 +270,7 @@ async def register_downloaded_file(
         else:
             for k, v in meta.items():
                 setattr(row, k, v)
+            row.is_offline = False
         await session.commit()
         await session.refresh(row)
         return row
@@ -261,7 +285,15 @@ async def get_library_stats() -> dict[str, Any]:
             )
         ).scalar() or 0
         missing_lyrics = (
-            await session.execute(select(func.count(LibraryTrack.id)).where(LibraryTrack.has_lyric == False))  # noqa: E712
+            await session.execute(
+                select(func.count(LibraryTrack.id)).where(
+                    LibraryTrack.has_lyric == False,  # noqa: E712
+                    LibraryTrack.is_offline == False,  # noqa: E712
+                )
+            )
+        ).scalar() or 0
+        offline = (
+            await session.execute(select(func.count(LibraryTrack.id)).where(LibraryTrack.is_offline == True))  # noqa: E712
         ).scalar() or 0
         unreadable = (
             await session.execute(select(func.count(LibraryTrack.id)).where(LibraryTrack.scan_status == "unreadable"))
@@ -275,6 +307,7 @@ async def get_library_stats() -> dict[str, Any]:
         "total_tracks": total,
         "total_artists": artists,
         "missing_lyrics": missing_lyrics,
+        "offline": offline,
         "unreadable": unreadable,
         "untagged": untagged,
         "scan": {

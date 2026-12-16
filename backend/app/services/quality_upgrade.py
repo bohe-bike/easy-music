@@ -58,7 +58,10 @@ async def preview_quality_upgrade(scope: str = "non_lossless", page: int = 1, pa
         rows = (
             await session.execute(
                 select(LibraryTrack)
-                .where(LibraryTrack.scan_status != "unreadable")
+                .where(
+                    LibraryTrack.scan_status != "unreadable",
+                    LibraryTrack.is_offline == False,  # noqa: E712
+                )
                 .order_by(LibraryTrack.bitrate_kbps.asc(), LibraryTrack.artist.asc(), LibraryTrack.title.asc())
             )
         ).scalars().all()
@@ -175,7 +178,10 @@ async def _run_upgrade(
             return
 
         async with AsyncSessionLocal() as session:
-            stmt = select(LibraryTrack).where(LibraryTrack.scan_status != "unreadable")
+            stmt = select(LibraryTrack).where(
+                LibraryTrack.scan_status != "unreadable",
+                LibraryTrack.is_offline == False,  # noqa: E712
+            )
             if track_ids:
                 stmt = stmt.where(LibraryTrack.id.in_(track_ids))
             rows = (await session.execute(stmt)).scalars().all()
