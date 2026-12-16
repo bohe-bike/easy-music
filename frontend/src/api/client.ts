@@ -92,14 +92,23 @@ class ApiClient {
       : this.headers(init?.headers as Record<string, string>);
     const res = await fetch(path, { ...init, headers, credentials: "include" });
     if (!res.ok) {
-      let detail = `请求失败 (${res.status})`;
+      let payload: any = null;
       try {
-        const j = await res.json();
-        if (j?.detail) detail = j.detail;
+        payload = await res.json();
       } catch {
         // ignore
       }
-      throw new Error(detail);
+      const detail = payload?.detail;
+      const message =
+        typeof detail === "string"
+          ? detail
+          : detail && typeof detail === "object" && detail.message
+          ? String(detail.message)
+          : `请求失败 (${res.status})`;
+      const err = new Error(message) as Error & { status?: number; detail?: any };
+      err.status = res.status;
+      err.detail = detail;
+      throw err;
     }
     return res.json();
   }

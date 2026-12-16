@@ -233,11 +233,59 @@
         <div class="flex justify-end gap-2">
           <button @click="fulfillModal.open = false" class="btn-ghost px-4 py-2 text-xs">取消</button>
           <button
-            @click="submitFulfillUrl"
+            @click="submitFulfillUrl()"
             class="btn-primary px-4 py-2 text-xs"
             :disabled="fulfillModal.loading || !fulfillModal.url.trim()"
           >
             {{ fulfillModal.loading ? "提取下载中..." : "开始提取入库" }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Manual Supplement Duration Mismatch Confirmation (P1-01) -->
+    <div
+      v-if="durationConfirm.open"
+      class="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+      @click.self="durationConfirm.open = false"
+    >
+      <div
+        class="panel w-full sm:max-w-md p-5 sm:p-6 space-y-4 rounded-b-none sm:rounded-2xl max-h-[88dvh] overflow-y-auto"
+        style="padding-bottom: calc(1.5rem + env(safe-area-inset-bottom))"
+      >
+        <div>
+          <h3 class="text-base font-bold">音频时长与原曲差异较大</h3>
+          <p class="text-xs mt-1" style="color: var(--text-secondary)">
+            目标曲目：<b>{{ durationConfirm.task?.title }}</b> - {{ durationConfirm.task?.artist }}
+          </p>
+        </div>
+        <div class="grid grid-cols-2 gap-3 text-sm">
+          <div class="p-3 rounded-xl" style="background: var(--bg-app)">
+            <div class="text-[11px]" style="color: var(--text-muted)">原曲时长</div>
+            <div class="font-semibold mt-0.5">{{ formatDuration(durationConfirm.expected) }}</div>
+          </div>
+          <div class="p-3 rounded-xl" style="background: var(--bg-app)">
+            <div class="text-[11px]" style="color: var(--text-muted)">文件实际时长</div>
+            <div class="font-semibold mt-0.5" style="color: var(--amber)">{{ formatDuration(durationConfirm.actual) }}</div>
+          </div>
+        </div>
+        <p class="text-xs" style="color: var(--text-secondary)">
+          两者时长差异超出自动校验容差，请确认这是同一录音的版本。确认后仍会按手动补档写入曲库。
+        </p>
+        <div class="flex justify-end gap-2">
+          <button
+            @click="durationConfirm.open = false"
+            class="btn-ghost px-4 py-2 text-xs"
+            :disabled="durationConfirm.loading"
+          >
+            取消
+          </button>
+          <button
+            @click="confirmDurationMismatch"
+            class="btn-primary px-4 py-2 text-xs"
+            :disabled="durationConfirm.loading"
+          >
+            {{ durationConfirm.loading ? "入库中..." : "确认仍然入库" }}
           </button>
         </div>
       </div>
@@ -264,6 +312,25 @@ const fulfillModal = ref<{ open: boolean; task: any; url: string; loading: boole
   open: false,
   task: null,
   url: "",
+  loading: false,
+});
+const durationConfirm = ref<{
+  open: boolean;
+  task: any;
+  expected: number;
+  actual: number;
+  mode: "url" | "upload";
+  url: string;
+  file: File | null;
+  loading: boolean;
+}>({
+  open: false,
+  task: null,
+  expected: 0,
+  actual: 0,
+  mode: "url",
+  url: "",
+  file: null,
   loading: false,
 });
 
@@ -343,34 +410,104 @@ async function clearFailed() {
 function openFulfillUrl(task: any) {
   fulfillModal.value = { open: true, task, url: "", loading: false };
 }
-async function submitFulfillUrl() {
+function getDurationMismatch(err: any) {
+  const detail = err?.detail;
+  if (err?.status === 409 && detail && detail.code === "duration_mismatch") return detail;
+  return null;
+}
+function openDurationConfirm(
+  task: any,
+  detail: any,
+  mode: "url" | "upload",
+  url = "",
+  file: File | null = null
+) {
+  durationConfirm.value = {
+    open: true,
+    task,
+    expected: Number(detail.expected_duration_ms || 0),
+    actual: Number(detail.actual_duration_ms || 0),
+    mode,
+    url,
+    file,
+    loading: false,
+  };
+}
+async function submitFulfillUrl(confirm = false) {
   if (!fulfillModal.value.task || !fulfillModal.value.url.trim()) return;
   fulfillModal.value.loading = true;
   try {
-    await api.post(`/api/downloads/${fulfillModal.value.task.id}/fulfill-url`, { url: fulfillModal.value.url.trim() });
+    await api.post(
+      `/api/downloads/${fulfillModal.value.task.id}/fulfill-url${confirm ? "?confirm_duration=true" : ""}`,
+      { url: fulfillModal.value.url.trim() }
+    );
     fulfillModal.value.open = false;
     await downloads.fetchSnapshot();
     app.notify(`《${fulfillModal.value.task.title}》已从链接提取并入库！`, "success");
   } catch (e: any) {
-    app.notify(e?.message || "提取失败", "error");
+    const mismatch = getDurationMismatch(e);
+    if (mismatch) {
+      const task = fulfillModal.value.task;
+      const url = fulfillModal.value.url.trim();
+      fulfillModal.value.open = false;
+      openDurationConfirm(task, mismatch, "url", url);
+    } else {
+      app.notify(e?.message || "提取失败", "error");
+    }
   } finally {
     fulfillModal.value.loading = false;
   }
 }
-async function onUploadFulfill(task: any, e: Event) {
-  const input = e.target as HTMLInputElement;
-  const f = input.files?.[0];
-  if (!f) return;
+async function sendUploadFulfill(task: any, file: File) {
   const fd = new FormData();
-  fd.append("file", f);
+  fd.append("file", file);
   try {
     await api.post(`/api/downloads/${task.id}/fulfill-upload`, fd);
     await downloads.fetchSnapshot();
     app.notify(`《${task.title}》已手动上传并入库！`, "success");
   } catch (err: any) {
-    app.notify(err?.message || "上传失败", "error");
+    const mismatch = getDurationMismatch(err);
+    if (mismatch) {
+      openDurationConfirm(task, mismatch, "upload", "", file);
+    } else {
+      app.notify(err?.message || "上传失败", "error");
+    }
+  }
+}
+async function onUploadFulfill(task: any, e: Event) {
+  const input = e.target as HTMLInputElement;
+  const f = input.files?.[0];
+  input.value = "";
+  if (!f) return;
+  await sendUploadFulfill(task, f);
+}
+async function confirmDurationMismatch() {
+  const c = durationConfirm.value;
+  if (!c.task || c.loading) return;
+  c.loading = true;
+  try {
+    if (c.mode === "url") {
+      await api.post(`/api/downloads/${c.task.id}/fulfill-url?confirm_duration=true`, { url: c.url });
+    } else if (c.file) {
+      const fd = new FormData();
+      fd.append("file", c.file);
+      await api.post(`/api/downloads/${c.task.id}/fulfill-upload?confirm_duration=true`, fd);
+    } else {
+      return;
+    }
+    durationConfirm.value.open = false;
+    await downloads.fetchSnapshot();
+    app.notify(`《${c.task.title}》已确认时长并入库！`, "success");
+  } catch (err: any) {
+    const mismatch = getDurationMismatch(err);
+    if (mismatch) {
+      c.expected = Number(mismatch.expected_duration_ms || c.expected);
+      c.actual = Number(mismatch.actual_duration_ms || c.actual);
+    } else {
+      app.notify(err?.message || "入库失败", "error");
+    }
   } finally {
-    input.value = "";
+    c.loading = false;
   }
 }
 async function confirmCandidate(id: number, idx: number) {

@@ -31,7 +31,7 @@ from app.models.schemas import (
     SourceUpdateRequest,
 )
 from app.providers.registry import registry
-from app.services.downloader import download_manager, task_to_dict
+from app.services.downloader import DurationMismatchError, download_manager, task_to_dict
 
 router = APIRouter(prefix="/api", tags=["core"])
 
@@ -312,27 +312,55 @@ async def accept_all_no_lyric():
 
 
 @router.post("/downloads/{task_id}/fulfill-url", dependencies=[Depends(require_auth)])
-async def fulfill_task_from_url(task_id: int, payload: dict):
+async def fulfill_task_from_url(task_id: int, payload: dict, confirm_duration: bool = False):
     url = str(payload.get("url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="请提供有效的 B站 / YouTube / SoundCloud 链接")
+    confirm_duration = bool(confirm_duration or payload.get("confirm_duration"))
     try:
-        return await download_manager.fulfill_from_url(task_id, url)
+        return await download_manager.fulfill_from_url(task_id, url, confirm_duration=confirm_duration)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except DurationMismatchError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "duration_mismatch",
+                "message": str(exc),
+                "expected_duration_ms": exc.expected_duration_ms,
+                "actual_duration_ms": exc.actual_duration_ms,
+                "tolerance_ms": exc.tolerance_ms,
+            },
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"从链接补充失败：{exc}")
 
 
 @router.post("/downloads/{task_id}/fulfill-upload", dependencies=[Depends(require_auth)])
-async def fulfill_task_from_upload(task_id: int, file: UploadFile = File(...)):
+async def fulfill_task_from_upload(task_id: int, file: UploadFile = File(...), confirm_duration: bool = False):
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="上传文件为空")
     try:
-        return await download_manager.fulfill_from_upload(task_id, file.filename or "audio.mp3", content)
+        return await download_manager.fulfill_from_upload(
+            task_id,
+            file.filename or "audio.mp3",
+            content,
+            confirm_duration=confirm_duration,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except DurationMismatchError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "duration_mismatch",
+                "message": str(exc),
+                "expected_duration_ms": exc.expected_duration_ms,
+                "actual_duration_ms": exc.actual_duration_ms,
+                "tolerance_ms": exc.tolerance_ms,
+            },
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"手动上传入库失败：{exc}")
 

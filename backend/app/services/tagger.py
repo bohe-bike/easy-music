@@ -131,11 +131,14 @@ def verify_audio_file(
 
         # Strict duration tolerance: max(3s, expected * 2%) (#02)
         if expected_duration_ms > 0:
-            tolerance_ms = max(3_000, int(expected_duration_ms * 0.02))
+            tolerance_ms = duration_tolerance_ms(expected_duration_ms)
             diff_ms = abs(duration_ms - expected_duration_ms)
             if diff_ms > tolerance_ms:
                 return False, {
-                    "reason": f"音频时长偏差过大（实际 {duration_ms // 1000}s / 原曲 {expected_duration_ms // 1000}s）"
+                    "reason": f"音频时长偏差过大（实际 {duration_ms // 1000}s / 原曲 {expected_duration_ms // 1000}s）",
+                    "duration_ms": duration_ms,
+                    "expected_duration_ms": expected_duration_ms,
+                    "tolerance_ms": tolerance_ms,
                 }
 
         return True, {
@@ -145,6 +148,11 @@ def verify_audio_file(
         }
     except Exception as exc:
         return False, {"reason": f"音频校验失败: {exc}"}
+
+
+def duration_tolerance_ms(expected_duration_ms: int) -> int:
+    """Shared duration tolerance for automatic and manual-supplement checks."""
+    return max(3_000, int(expected_duration_ms * 0.02))
 
 
 def write_audio_tags(
