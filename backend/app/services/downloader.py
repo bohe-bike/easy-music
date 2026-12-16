@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.auth import get_setting_value
 from app.core.config import settings
@@ -47,7 +48,7 @@ def _normalize_quality_code(audio_format: str, bitrate_str: str) -> str:
     if fmt in LOSSLESS_FORMATS:
         return "flac"
     kbps = _parse_bitrate_kbps(bitrate_str)
-    if kbps >= 256:
+    if kbps >= 300:
         return "320k"
     if kbps > 0:
         return "128k"
@@ -124,6 +125,23 @@ class DownloadManager:
         self._active_tasks: dict[int, asyncio.Task] = {}
         self._paused_ids: set[int] = set()
         self._current_speeds: dict[int, int] = {}
+        self._enqueue_locks: dict[str, asyncio.Lock] = {}
+        self._fulfill_locks: dict[int, asyncio.Lock] = {}
+        self._fulfill_tasks: dict[int, asyncio.Task] = {}
+
+    def _get_enqueue_lock(self, key: str) -> asyncio.Lock:
+        lock = self._enqueue_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._enqueue_locks[key] = lock
+        return lock
+
+    def _get_fulfill_lock(self, task_id: int) -> asyncio.Lock:
+        lock = self._fulfill_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._fulfill_locks[task_id] = lock
+        return lock
 
     @property
     def total_speed_bps(self) -> int:
@@ -157,7 +175,7 @@ class DownloadManager:
         self._active_tasks.clear()
 
     async def enqueue(self, req: DownloadCreateRequest) -> tuple[DownloadTask, bool]:
-        """Enqueue a track idempotently; merges user default quality & fallback settings when omitted (#06)."""
+        """Enqueue a track idempotently with per-key lock + DB unique index; includes source+song_id when allow_fallback=False (#02, #06)."""
         version_tag = extract_version_tag(req.title, req.version_tag)
         nk = build_norm_key(req.title, req.artist, version_tag)
 
@@ -168,49 +186,71 @@ class DownloadManager:
             else:
                 eff_fallback = (await get_setting_value(session, "download.allow_fallback", "true")) == "true"
 
-            idem_key = f"{nk}|{eff_quality}"
+        eff_q = eff_quality or "auto"
+        # Include platform + song_id when allow_fallback=False so different platforms never collide (#02)
+        if eff_fallback:
+            idem_key = f"{nk}|{eff_q}|fb"
+        else:
+            idem_key = f"{nk}|{eff_q}|strict|{req.source}:{req.song_id}"
 
-            # Only reuse an active task when quality AND allow_fallback match (never relax flac/no-fallback to auto/fallback)
-            existing = (
-                await session.execute(
-                    select(DownloadTask).where(
-                        DownloadTask.idempotency_key == idem_key,
-                        DownloadTask.allow_fallback == eff_fallback,
-                        DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+        async with self._get_enqueue_lock(idem_key):
+            async with AsyncSessionLocal() as session:
+                existing = (
+                    await session.execute(
+                        select(DownloadTask).where(
+                            DownloadTask.idempotency_key == idem_key,
+                            DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                        )
                     )
-                )
-            ).scalars().first()
-            if existing:
-                return existing, False
+                ).scalars().first()
+                if existing:
+                    return existing, False
 
-            task = DownloadTask(
-                idempotency_key=idem_key,
-                source=req.source,
-                song_id=req.song_id,
-                title=req.title,
-                artist=req.artist,
-                album=req.album,
-                album_id=req.album_id,
-                version_tag=version_tag,
-                cover_url=req.cover_url,
-                duration_ms=req.duration_ms,
-                quality=eff_quality or "auto",
-                allow_fallback=eff_fallback,
-                status="waiting",
-                stage="等待调度",
-                extra_json=json.dumps(req.extra or {}, ensure_ascii=False),
-            )
-            session.add(task)
-            await session.commit()
-            await session.refresh(task)
-            event_bus.publish("task_update", task_to_dict(task))
-            return task, True
+                task = DownloadTask(
+                    idempotency_key=idem_key,
+                    source=req.source,
+                    song_id=req.song_id,
+                    title=req.title,
+                    artist=req.artist,
+                    album=req.album,
+                    album_id=req.album_id,
+                    version_tag=version_tag,
+                    cover_url=req.cover_url,
+                    duration_ms=req.duration_ms,
+                    quality=eff_q,
+                    allow_fallback=eff_fallback,
+                    status="waiting",
+                    stage="等待调度",
+                    extra_json=json.dumps(req.extra or {}, ensure_ascii=False),
+                )
+                session.add(task)
+                try:
+                    await session.commit()
+                    await session.refresh(task)
+                except IntegrityError:
+                    await session.rollback()
+                    existing2 = (
+                        await session.execute(
+                            select(DownloadTask).where(
+                                DownloadTask.idempotency_key == idem_key,
+                                DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                            )
+                        )
+                    ).scalars().first()
+                    if existing2:
+                        return existing2, False
+                    raise
+                event_bus.publish("task_update", task_to_dict(task))
+                return task, True
 
     async def pause_task(self, task_id: int) -> Optional[dict]:
         self._paused_ids.add(task_id)
         running = self._active_tasks.get(task_id)
         if running and not running.done():
             running.cancel()
+        fulfilling = self._fulfill_tasks.get(task_id)
+        if fulfilling and not fulfilling.done():
+            fulfilling.cancel()
         async with AsyncSessionLocal() as session:
             task = await session.get(DownloadTask, task_id)
             if not task:
@@ -378,7 +418,28 @@ class DownloadManager:
         media_url: str,
         confirm_duration: bool = False,
     ) -> dict[str, Any]:
+        """Deduplicated, pause-aware, atomic URL audio extraction & library registration (#03, #04, #05)."""
+        existing = self._fulfill_tasks.get(task_id)
+        if existing and not existing.done():
+            return await asyncio.shield(existing)
+
+        coro = self._fulfill_from_url_impl(task_id, media_url, confirm_duration=confirm_duration)
+        runner = asyncio.create_task(coro)
+        self._fulfill_tasks[task_id] = runner
+        try:
+            return await asyncio.shield(runner)
+        finally:
+            if self._fulfill_tasks.get(task_id) is runner and runner.done():
+                self._fulfill_tasks.pop(task_id, None)
+
+    async def _fulfill_from_url_impl(
+        self,
+        task_id: int,
+        media_url: str,
+        confirm_duration: bool = False,
+    ) -> dict[str, Any]:
         """Extract pure audio from a user-supplied Bilibili / YouTube / SoundCloud URL via yt-dlp and tag with task metadata."""
+        self._paused_ids.discard(task_id)
         async with AsyncSessionLocal() as session:
             task = await session.get(DownloadTask, task_id)
             if not task:
@@ -386,7 +447,19 @@ class DownloadManager:
             template = await get_setting_value(session, "download.file_template", "${artist}/${album}/${title}")
             dl_lyric = (await get_setting_value(session, "download.lyric", "true")) == "true"
             embed_lyric = (await get_setting_value(session, "download.embed_lyric", "true")) == "true"
-            prev_status, prev_stage, prev_message = task.status, task.stage, task.message
+            prev_state = {
+                "status": task.status,
+                "stage": task.stage,
+                "message": task.message,
+                "progress": task.progress,
+                "downloaded_bytes": task.downloaded_bytes,
+                "total_bytes": task.total_bytes,
+                "file_path": task.file_path,
+                "file_size": task.file_size,
+                "resolved_source": task.resolved_source,
+                "actual_format": task.actual_format,
+                "actual_bitrate": task.actual_bitrate,
+            }
             task.status = "downloading"
             task.stage = "正在解析链接音频流..."
             task.progress = 0
@@ -493,6 +566,8 @@ class DownloadManager:
                         task.total_bytes = total
                         with open(part_path, "wb") as f:
                             async for chunk in resp.aiter_bytes(65536):
+                                if task_id in self._paused_ids:
+                                    raise asyncio.CancelledError()
                                 f.write(chunk)
                                 downloaded += len(chunk)
                                 now = time.monotonic()
@@ -506,6 +581,9 @@ class DownloadManager:
                                     event_bus.publish("task_progress", task_to_dict(task))
                                     last_emit = now
                                     last_bytes = downloaded
+
+                if task_id in self._paused_ids:
+                    raise asyncio.CancelledError()
 
                 task.progress = 100
                 task.downloaded_bytes = downloaded
@@ -553,6 +631,8 @@ class DownloadManager:
 
                 # Lock the TRUE final path and never silently overwrite an existing file
                 async with reserve_target_path(desired_path):
+                    if task_id in self._paused_ids:
+                        raise asyncio.CancelledError()
                     final_path = _non_colliding_path(desired_path)
                     tagged_tmp = final_path.with_name(f".{final_path.stem}.{uid}.tmp{final_path.suffix}")
                     os.replace(part_path, tagged_tmp)
@@ -570,13 +650,21 @@ class DownloadManager:
                     except Exception:
                         pass
 
+                    if task_id in self._paused_ids:
+                        raise asyncio.CancelledError()
+
                     os.replace(tagged_tmp, final_path)
                     part_path = None
+                    created_lrc: Optional[Path] = None
                     try:
                         if dl_lyric and lyric_text:
                             lrc_target = final_path.with_suffix(".lrc")
                             if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
                                 lrc_target.write_text(lyric_text, encoding="utf-8")
+                                created_lrc = lrc_target
+
+                        # Register in library BEFORE committing task=completed so DB & disk stay atomic (#03)
+                        await register_downloaded_file(final_path, "custom_url", task.song_id)
 
                         task.resolved_source = "custom_url"
                         task.actual_format = real_fmt
@@ -588,22 +676,37 @@ class DownloadManager:
                         task.stage = "已从自定义链接补充入库"
                         task.message = duration_note
                         await session.commit()
-                        await register_downloaded_file(final_path, "custom_url", task.song_id)
                     except Exception:
+                        await session.rollback()
                         final_path.unlink(missing_ok=True)
+                        if created_lrc and created_lrc.exists():
+                            created_lrc.unlink(missing_ok=True)
                         raise
                     d = task_to_dict(task)
                     event_bus.publish("task_update", d)
                     return d
+        except asyncio.CancelledError:
+            if part_path and part_path.exists():
+                part_path.unlink(missing_ok=True)
+            async with AsyncSessionLocal() as session:
+                task = await session.get(DownloadTask, task_id)
+                if task:
+                    task.status = "paused"
+                    task.stage = "已暂停"
+                    task.speed_bps = 0
+                    await session.commit()
+                    d = task_to_dict(task)
+                    event_bus.publish("task_update", d)
+                    return d
+            raise
         except Exception:
             if part_path and part_path.exists():
                 part_path.unlink(missing_ok=True)
             async with AsyncSessionLocal() as session:
                 task = await session.get(DownloadTask, task_id)
-                if task and task.status == "downloading":
-                    task.status = prev_status
-                    task.stage = prev_stage
-                    task.message = prev_message
+                if task:
+                    for k, v in prev_state.items():
+                        setattr(task, k, v)
                     task.speed_bps = 0
                     await session.commit()
                     event_bus.publish("task_update", task_to_dict(task))
@@ -697,11 +800,16 @@ class DownloadManager:
 
                     os.replace(tagged_tmp, final_path)
                     tmp_file = None
+                    created_lrc: Optional[Path] = None
                     try:
                         if dl_lyric and lyric_text:
                             lrc_target = final_path.with_suffix(".lrc")
                             if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
                                 lrc_target.write_text(lyric_text, encoding="utf-8")
+                                created_lrc = lrc_target
+
+                        # Register in library BEFORE committing task=completed so DB & disk stay atomic (#03)
+                        await register_downloaded_file(final_path, "upload", task.song_id)
 
                         task.resolved_source = "upload"
                         task.actual_format = real_fmt
@@ -713,9 +821,11 @@ class DownloadManager:
                         task.stage = "已手动上传入库"
                         task.message = duration_note
                         await session.commit()
-                        await register_downloaded_file(final_path, "upload", task.song_id)
                     except Exception:
+                        await session.rollback()
                         final_path.unlink(missing_ok=True)
+                        if created_lrc and created_lrc.exists():
+                            created_lrc.unlink(missing_ok=True)
                         raise
                     d = task_to_dict(task)
                     event_bus.publish("task_update", d)
@@ -770,11 +880,11 @@ class DownloadManager:
                 if st and st.url and not st.is_trial:
                     st_fmt = (st.audio_format or "").lstrip(".").lower()
                     st_kbps = _parse_bitrate_kbps(st.bitrate)
-                    # Check quality downgrade if user explicitly requested FLAC or 320k
+                    # Check quality downgrade if user explicitly requested FLAC or 320k (strict >= 300k for 320k)
                     if task.quality == "flac" and st_fmt not in LOSSLESS_FORMATS:
                         if not task.allow_fallback:
                             return None, "原源无 FLAC 无损版本（已禁用自动换源）", None
-                    elif task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 256:
+                    elif task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 300:
                         if not task.allow_fallback:
                             return None, f"原源仅提供 {st_fmt.upper()} {st.bitrate}（低于指定的 320K，且已禁用自动换源）", None
                     else:
@@ -828,7 +938,7 @@ class DownloadManager:
                         cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
                         cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（非 FLAC），请确认降质"
                         return None, "跨源直链非 FLAC 无损，需确认降质", [cand_dict]
-                    if task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 256:
+                    if task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 300:
                         cand_dict = decision.selected.to_dict()
                         cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
                         cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（低于 320K），请确认降质"
@@ -977,20 +1087,40 @@ class DownloadManager:
                 if real_br > 0:
                     task.actual_bitrate = f"{real_br}k"
 
-                # Guard against silent quality downgrade after real-file verification
+                # Guard against silent quality downgrade after real-file verification (#06)
+                # Populate a selectable downgrade candidate so user can accept measured quality or switch source
+                downgrade_reason = ""
                 if task.quality == "flac" and real_fmt not in LOSSLESS_FORMATS:
+                    downgrade_reason = f"实测音频仅 {real_fmt.upper()} {real_br or '未知'}K（非指定的 FLAC 无损），请确认接受降质或换源"
+                elif task.quality == "320k" and real_fmt not in LOSSLESS_FORMATS and real_br < 300:
+                    br_label = f"{real_br}K" if real_br > 0 else "未知码率"
+                    downgrade_reason = f"实测音频仅 {real_fmt.upper()} {br_label}（未达指定的 320K），请确认接受降质或换源"
+
+                if downgrade_reason:
                     part_path.unlink(missing_ok=True)
+                    measured_q = _normalize_quality_code(real_fmt, f"{real_br}k" if real_br > 0 else "")
+                    if measured_q == task.quality:
+                        measured_q = "auto"
+                    accept_cand = {
+                        "track": {
+                            "source": task.resolved_source or task.source,
+                            "song_id": task.resolved_song_id or task.song_id,
+                            "title": task.title,
+                            "artist": task.artist,
+                            "album": task.album,
+                            "cover_url": task.cover_url,
+                            "duration_ms": int(verify_info.get("duration_ms") or task.duration_ms or 0),
+                            "version_tag": task.version_tag,
+                        },
+                        "version_tag": task.version_tag or "录音室版",
+                        "chosen_quality": measured_q,
+                        "quality_downgraded": True,
+                        "diff_summary": f"接受实测版本（{real_fmt.upper()} {real_br}K）" if real_br > 0 else f"接受实测版本（{real_fmt.upper()} 未知码率）",
+                    }
                     task.status = "needs_review"
                     task.stage = "待核对音质"
-                    task.message = f"实测音频仅 {real_fmt.upper()} {real_br}K（非指定的 FLAC 无损），请核对或换源"
-                    await session.commit()
-                    event_bus.publish("task_update", task_to_dict(task))
-                    return
-                if task.quality == "320k" and real_fmt not in LOSSLESS_FORMATS and 0 < real_br < 256:
-                    part_path.unlink(missing_ok=True)
-                    task.status = "needs_review"
-                    task.stage = "待核对音质"
-                    task.message = f"实测音频仅 {real_fmt.upper()} {real_br}K（低于指定的 320K），请核对或换源"
+                    task.message = downgrade_reason
+                    task.candidates_json = json.dumps([accept_cand], ensure_ascii=False)
                     await session.commit()
                     event_bus.publish("task_update", task_to_dict(task))
                     return

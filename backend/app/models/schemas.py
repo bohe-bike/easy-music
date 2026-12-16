@@ -75,6 +75,11 @@ class BatchDownloadRequest(BaseModel):
     tracks: list[DownloadCreateRequest]
 
 
+class FulfillUrlRequest(BaseModel):
+    url: str
+    confirm_duration: Optional[bool] = None
+
+
 class ParseUrlRequest(BaseModel):
     url: str
     quality: Optional[str] = None

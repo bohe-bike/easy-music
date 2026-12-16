@@ -26,6 +26,7 @@ from app.models.db_models import DownloadTask
 from app.models.schemas import (
     BatchDownloadRequest,
     DownloadCreateRequest,
+    FulfillUrlRequest,
     LoginRequest,
     SettingsUpdateRequest,
     SourceUpdateRequest,
@@ -312,13 +313,19 @@ async def accept_all_no_lyric():
 
 
 @router.post("/downloads/{task_id}/fulfill-url", dependencies=[Depends(require_auth)])
-async def fulfill_task_from_url(task_id: int, payload: dict, confirm_duration: bool = False):
-    url = str(payload.get("url") or "").strip()
+async def fulfill_task_from_url(
+    task_id: int,
+    payload: FulfillUrlRequest,
+    confirm_duration: Optional[bool] = None,
+):
+    url = (payload.url or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="请提供有效的 B站 / YouTube / SoundCloud 链接")
-    confirm_duration = bool(confirm_duration or payload.get("confirm_duration"))
+    if confirm_duration is not None and payload.confirm_duration is not None and confirm_duration != payload.confirm_duration:
+        raise HTTPException(status_code=400, detail="confirm_duration 参数冲突")
+    eff_confirm = bool(confirm_duration is True or payload.confirm_duration is True)
     try:
-        return await download_manager.fulfill_from_url(task_id, url, confirm_duration=confirm_duration)
+        return await download_manager.fulfill_from_url(task_id, url, confirm_duration=eff_confirm)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except DurationMismatchError as exc:
@@ -376,6 +383,14 @@ async def confirm_task_candidate(task_id: int, candidate_index: int = Query(defa
             raise HTTPException(status_code=400, detail="候选版本无效")
         chosen = cands[candidate_index]
         tr = chosen.get("track") or {}
+        # Preserve original playlist/track provenance before overwriting source & song_id (#07)
+        extra = json.loads(task.extra_json or "{}")
+        if not extra.get("origin_source"):
+            extra["origin_source"] = task.source
+        if not extra.get("origin_song_id"):
+            extra["origin_song_id"] = task.song_id
+        task.extra_json = json.dumps(extra, ensure_ascii=False)
+
         task.source = tr["source"]
         task.song_id = tr["song_id"]
         # Sync confirmed candidate metadata while keeping task id (#08)
@@ -398,6 +413,13 @@ async def confirm_task_candidate(task_id: int, candidate_index: int = Query(defa
             task.quality = "auto"
         ver = chosen.get("version_tag") or ""
         task.version_tag = "" if ver in ("录音室版", "原版") else ver
+        # Refresh idempotency_key after confirmation so active dedup stays consistent (#02)
+        from app.services.matcher import build_norm_key
+        nk = build_norm_key(task.title, task.artist, task.version_tag)
+        if task.allow_fallback:
+            task.idempotency_key = f"{nk}|{task.quality}|fb"
+        else:
+            task.idempotency_key = f"{nk}|{task.quality}|strict|{task.source}:{task.song_id}"
         task.status = "waiting"
         task.stage = "已确认版本，重新排队"
         task.message = ""

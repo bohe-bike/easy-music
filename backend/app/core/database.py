@@ -54,11 +54,36 @@ async def init_db() -> None:
         if "is_offline" not in lib_col_names:
             await conn.execute(text("ALTER TABLE library_tracks ADD COLUMN is_offline BOOLEAN DEFAULT 0"))
 
-        # Safe additive migration for persisting batch allow_fallback preference
+        # Safe additive migration for persisting batch allow_fallback & completeness metadata
         pb_cols = (await conn.execute(text("PRAGMA table_info(parse_batches)"))).fetchall()
         pb_col_names = {c[1] for c in pb_cols}
         if "allow_fallback" not in pb_col_names:
             await conn.execute(text("ALTER TABLE parse_batches ADD COLUMN allow_fallback BOOLEAN DEFAULT 1"))
+        if "is_complete" not in pb_col_names:
+            await conn.execute(text("ALTER TABLE parse_batches ADD COLUMN is_complete BOOLEAN DEFAULT 1"))
+        if "expected_total" not in pb_col_names:
+            await conn.execute(text("ALTER TABLE parse_batches ADD COLUMN expected_total INTEGER DEFAULT 0"))
+        if "incomplete_reason" not in pb_col_names:
+            await conn.execute(text("ALTER TABLE parse_batches ADD COLUMN incomplete_reason TEXT DEFAULT ''"))
+
+        # Deduplicate any pre-existing duplicate active download_tasks before creating partial unique index (#02)
+        await conn.execute(
+            text(
+                "UPDATE download_tasks SET idempotency_key = idempotency_key || '#dup' || id "
+                "WHERE id NOT IN ("
+                "  SELECT MIN(id) FROM download_tasks "
+                "  WHERE status IN ('waiting', 'downloading', 'tagging', 'paused') AND idempotency_key != '' "
+                "  GROUP BY idempotency_key"
+                ") AND status IN ('waiting', 'downloading', 'tagging', 'paused') AND idempotency_key != ''"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_download_idem "
+                "ON download_tasks (idempotency_key) "
+                "WHERE status IN ('waiting', 'downloading', 'tagging', 'paused') AND idempotency_key != ''"
+            )
+        )
 
 
 async def get_db():

@@ -40,8 +40,8 @@ class YouTubeMusicProvider(MusicProvider):
 
     def __init__(self) -> None:
         super().__init__()
-        # Short-TTL search snapshot cache for stable deduplicated pagination (120s)
-        self._search_cache: dict[tuple[str, str], tuple[float, list[Any], int]] = {}
+        # Short-TTL append-only search snapshot cache keyed by (kind, keyword, proxy_mode, proxy_url)
+        self._search_cache: dict[tuple[str, str, str, str], tuple[float, list[Any], int]] = {}
 
     def _build_ytmusic(self, proxy: str, direct: bool = False):
         import requests
@@ -101,17 +101,25 @@ class YouTubeMusicProvider(MusicProvider):
         )
 
     async def _cached_search(
-        self, filter_kind: str, keyword: str, want: int, parser_fn
+        self,
+        filter_kind: str,
+        keyword: str,
+        want: int,
+        parser_fn,
+        id_fn,
+        bypass_cache: bool = False,
     ) -> list[Any]:
-        cache_key = (filter_kind, keyword.strip().lower())
+        pinfo = await get_overseas_proxy_info()
+        proxy = pinfo["effective_url"]
+        mode = pinfo["mode"]
+        direct = mode == "direct"
+
+        cache_key = (filter_kind, keyword.strip().lower(), mode, proxy)
         now = time.monotonic()
-        cached = self._search_cache.get(cache_key)
+        cached = None if bypass_cache else self._search_cache.get(cache_key)
         if cached and (now - cached[0]) < 120.0 and (len(cached[1]) >= want or cached[2] >= want):
             return cached[1]
 
-        pinfo = await get_overseas_proxy_info()
-        proxy = pinfo["effective_url"]
-        direct = pinfo["mode"] == "direct"
         fetch_limit = max(want, 60)
 
         def _do():
@@ -119,14 +127,31 @@ class YouTubeMusicProvider(MusicProvider):
             return ytm.search(keyword, filter=filter_kind, limit=fetch_limit)
 
         raw = await asyncio.to_thread(_do)
-        items = parser_fn(raw or [])
-        if len(self._search_cache) >= 64:
-            oldest_key = min(self._search_cache, key=lambda k: self._search_cache[k][0])
-            self._search_cache.pop(oldest_key, None)
-        self._search_cache[cache_key] = (now, items, fetch_limit)
+        fresh = parser_fn(raw or [])
+
+        # Append-only merge when expanding an existing fresh cache so already-displayed pages NEVER shift or repeat (#08)
+        if cached and (now - cached[0]) < 120.0:
+            merged = list(cached[1])
+            seen_ids = {id_fn(x) for x in merged}
+            for item in fresh:
+                iid = id_fn(item)
+                if iid not in seen_ids:
+                    seen_ids.add(iid)
+                    merged.append(item)
+            items = merged
+        else:
+            items = fresh
+
+        if not bypass_cache:
+            if len(self._search_cache) >= 64:
+                oldest_key = min(self._search_cache, key=lambda k: self._search_cache[k][0])
+                self._search_cache.pop(oldest_key, None)
+            self._search_cache[cache_key] = (now, items, fetch_limit)
         return items
 
-    async def search_songs(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[TrackItem], int]:
+    async def search_songs(
+        self, keyword: str, page: int = 1, page_size: int = 20, bypass_cache: bool = False
+    ) -> tuple[list[TrackItem], int]:
         want = page * page_size + 1
 
         def _parse(raw):
@@ -139,7 +164,9 @@ class YouTubeMusicProvider(MusicProvider):
                     out.append(t)
             return out
 
-        tracks = await self._cached_search("songs", keyword, want, _parse)
+        tracks = await self._cached_search(
+            "songs", keyword, want, _parse, id_fn=lambda x: x.song_id, bypass_cache=bypass_cache
+        )
         start = max(0, (page - 1) * page_size)
         return tracks[start : start + page_size], len(tracks)
 
@@ -163,7 +190,7 @@ class YouTubeMusicProvider(MusicProvider):
                     )
             return out
 
-        items = await self._cached_search("artists", keyword, want, _parse)
+        items = await self._cached_search("artists", keyword, want, _parse, id_fn=lambda x: x.artist_id)
         start = max(0, (page - 1) * page_size)
         return items[start : start + page_size], len(items)
 
@@ -191,7 +218,7 @@ class YouTubeMusicProvider(MusicProvider):
                 )
             return out
 
-        items = await self._cached_search("albums", keyword, want, _parse)
+        items = await self._cached_search("albums", keyword, want, _parse, id_fn=lambda x: x.album_id)
         start = max(0, (page - 1) * page_size)
         return items[start : start + page_size], len(items)
 
@@ -362,11 +389,24 @@ class YouTubeMusicProvider(MusicProvider):
                 return None
             cover = _best_thumb(data.get("thumbnails"))
             tracks = [t for r in (data.get("tracks") or []) if (t := self._row_to_track(r, default_cover=cover)) is not None]
+            raw_tc = data.get("trackCount") or 0
+            try:
+                expected_total = int(str(raw_tc).replace(",", "").strip() or 0)
+            except Exception:
+                expected_total = 0
+            is_complete = True
+            incomplete_reason = ""
+            if expected_total > 0 and len(tracks) < expected_total:
+                is_complete = False
+                incomplete_reason = f"YouTube Music 歌单仅获取到 {len(tracks)}/{expected_total} 首（可能未完整拉取）"
             return PlaylistParseResult(
                 name=str(data.get("title") or "YouTube Music 歌单"),
                 source=self.name,
                 cover_url=cover,
                 tracks=tracks,
+                is_complete=is_complete,
+                expected_total=expected_total or len(tracks),
+                incomplete_reason=incomplete_reason,
             )
         return None
 
@@ -377,7 +417,7 @@ class YouTubeMusicProvider(MusicProvider):
         sample_id = ""
         sample_album_id = ""
         try:
-            songs, total = await self.search_songs("YOASOBI", page=1, page_size=3)
+            songs, total = await self.search_songs("YOASOBI", page=1, page_size=3, bypass_cache=True)
             ms = int((time.perf_counter() - t0) * 1000)
             if songs:
                 sample_id = songs[0].song_id
@@ -393,27 +433,43 @@ class YouTubeMusicProvider(MusicProvider):
                 results.append(CapabilityCheck(cap, False, "pending", 0, "搜索失败，跳过检测"))
             return results
 
-        # Stream + real Range 0-1023 byte read check rejecting HTML error pages (#12)
+        # Stream + bounded Range read rejecting HTML, tiny payloads, and non-audio bytes (#09, #12)
         if sample_id:
             t0 = time.perf_counter()
             st = await self.get_stream_url(sample_id)
             if st and st.url:
                 try:
                     async with await create_http_client(
-                        overseas=True, url_hint=st.url, timeout=10.0, headers={**st.headers, "Range": "bytes=0-1023"}
+                        overseas=True, url_hint=st.url, timeout=10.0, headers={**st.headers, "Range": "bytes=0-2047"}
                     ) as client:
-                        resp = await client.get(st.url)
+                        async with client.stream("GET", st.url) as resp:
+                            chunks = bytearray()
+                            async for chunk in resp.aiter_bytes(1024):
+                                chunks.extend(chunk)
+                                if len(chunks) >= 2048:
+                                    break
+                            sample_bytes = bytes(chunks[:2048])
+                            status_code = resp.status_code
+                            ct = (resp.headers.get("content-type") or "").lower()
                         ms = int((time.perf_counter() - t0) * 1000)
-                        ct = (resp.headers.get("content-type") or "").lower()
-                        head = resp.content[:64].lstrip().lower()
-                        is_html = ("text/html" in ct) or head.startswith((b"<!doctype", b"<html", b"<head", b"<?xml"))
-                        is_audio_ct = ct.startswith("audio/") or ct.startswith("application/octet-stream") or "mp4" in ct or not ct
-                        ok_audio = resp.status_code in (200, 206) and len(resp.content) > 0 and not is_html and is_audio_ct
+                        head = sample_bytes[:64].lstrip().lower()
+                        is_html = ("text/html" in ct) or head.startswith((b"<!doctype", b"<html", b"<head", b"<?xml", b"{"))
+                        has_audio_magic = (
+                            (len(sample_bytes) >= 8 and sample_bytes[4:8] == b"ftyp")
+                            or sample_bytes.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"fLaC", b"OggS", b"RIFF", b"\x1a\x45\xdf\xa3"))
+                        )
+                        is_explicit_audio_ct = ct.startswith("audio/") or "mp4" in ct or "mpeg" in ct
+                        ok_audio = (
+                            status_code in (200, 206)
+                            and len(sample_bytes) >= 16
+                            and not is_html
+                            and (is_explicit_audio_ct or has_audio_magic)
+                        )
                         if ok_audio:
                             results.append(CapabilityCheck("stream", True, "ok", ms, f"试听流可读 ({st.audio_format.upper()} {st.bitrate})"))
                             results.append(CapabilityCheck("download", True, "ok", ms, f"纯音频下载可用 ({st.audio_format.upper()} {st.bitrate})"))
                         else:
-                            reason = f"返回非音频内容 ({ct or 'HTML'})" if is_html or not is_audio_ct else f"音频流响应异常 HTTP {resp.status_code}"
+                            reason = f"返回非音频内容 ({ct or '无媒体类型'}, {len(sample_bytes)} 字节)"
                             results.append(CapabilityCheck("stream", False, "failed", ms, reason))
                             results.append(CapabilityCheck("download", False, "failed", ms, reason))
                 except Exception as exc:

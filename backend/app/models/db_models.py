@@ -148,6 +148,9 @@ class ParseBatch(Base):
     cover_url: Mapped[str] = mapped_column(Text, default="")
     quality: Mapped[str] = mapped_column(String(32), default="auto")
     allow_fallback: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_complete: Mapped[bool] = mapped_column(Boolean, default=True)
+    expected_total: Mapped[int] = mapped_column(Integer, default=0)
+    incomplete_reason: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(32), default="ready")  # parsing | ready | failed
     message: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

@@ -272,6 +272,15 @@
             </div>
           </div>
         </div>
+        <div v-if="drawerArtistCtx && drawerHasMore" class="flex justify-center pt-1">
+          <button
+            @click="loadMoreArtistSongs"
+            class="btn-ghost px-4 py-2 text-xs"
+            :disabled="drawerLoadingMore"
+          >
+            {{ drawerLoadingMore ? "加载中..." : "加载更多曲目" }}
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -297,6 +306,10 @@ const drawerOpen = ref(false);
 const drawerTitle = ref("");
 const drawerSubtitle = ref("");
 const drawerTracks = ref<any[]>([]);
+const drawerArtistCtx = ref<{ source: string; artist_id: string } | null>(null);
+const drawerPage = ref(1);
+const drawerHasMore = ref(false);
+const drawerLoadingMore = ref(false);
 
 const kinds = [
   { id: "song" as const, label: "单曲" },
@@ -316,6 +329,7 @@ function playSong(item: any) {
     duration_ms: item.duration_ms,
     source: item.source,
     song_id: item.song_id,
+    version_tag: item.version_tag || "",
   });
 }
 
@@ -329,6 +343,7 @@ function addToQueue(item: any) {
     duration_ms: item.duration_ms,
     source: item.source,
     song_id: item.song_id,
+    version_tag: item.version_tag || "",
   });
   app.notify(`已加入播放队列：《${item.title}》`, "info");
 }
@@ -356,13 +371,42 @@ async function downloadSong(item: any, quality?: string) {
 async function openArtist(ar: any) {
   drawerOpen.value = true;
   drawerTitle.value = ar.name;
-  drawerSubtitle.value = "歌手热门曲目";
+  drawerSubtitle.value = "歌手曲目";
   drawerTracks.value = [];
+  drawerArtistCtx.value = { source: ar.source, artist_id: ar.artist_id };
+  drawerPage.value = 1;
+  drawerHasMore.value = false;
   try {
-    const res = await api.get(`/api/artist/${ar.source}/${ar.artist_id}`);
+    const res = await api.get(`/api/artist/${ar.source}/${ar.artist_id}?page=1&page_size=50`);
     drawerTracks.value = res.songs || [];
+    drawerHasMore.value = Boolean(res.has_more);
   } catch (e: any) {
     app.notify(e?.message || "加载歌手曲目失败", "error");
+  }
+}
+
+async function loadMoreArtistSongs() {
+  if (!drawerArtistCtx.value || drawerLoadingMore.value) return;
+  drawerLoadingMore.value = true;
+  const nextPage = drawerPage.value + 1;
+  try {
+    const { source, artist_id } = drawerArtistCtx.value;
+    const res = await api.get(`/api/artist/${source}/${artist_id}?page=${nextPage}&page_size=50`);
+    const more = res.songs || [];
+    const seen = new Set(drawerTracks.value.map((t) => `${t.source}:${t.song_id}`));
+    for (const t of more) {
+      const k = `${t.source}:${t.song_id}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        drawerTracks.value.push(t);
+      }
+    }
+    drawerPage.value = nextPage;
+    drawerHasMore.value = Boolean(res.has_more) && more.length > 0;
+  } catch (e: any) {
+    app.notify(e?.message || "加载更多曲目失败", "error");
+  } finally {
+    drawerLoadingMore.value = false;
   }
 }
 
@@ -371,6 +415,8 @@ async function openAlbum(al: any) {
   drawerTitle.value = al.name;
   drawerSubtitle.value = `${al.artist} · 专辑曲目`;
   drawerTracks.value = [];
+  drawerArtistCtx.value = null;
+  drawerHasMore.value = false;
   try {
     const res = await api.get(`/api/album/${al.source}/${al.album_id}`);
     drawerTracks.value = res.tracks || [];

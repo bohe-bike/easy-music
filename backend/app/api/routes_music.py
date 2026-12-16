@@ -101,15 +101,23 @@ async def search_tips(q: str = Query(..., min_length=1), source: str = Query(def
 
 
 @router.get("/artist/{source}/{artist_id}", dependencies=[Depends(require_auth)])
-async def artist_detail(source: str, artist_id: str):
+async def artist_detail(
+    source: str,
+    artist_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+):
     p = registry.get(source)
     if not p:
         raise HTTPException(status_code=404, detail="未知音源")
-    songs = await p.get_artist_songs(artist_id, page=1, page_size=50)
-    albums = await p.get_artist_albums(artist_id)
+    songs = await p.get_artist_songs(artist_id, page=page, page_size=page_size)
+    albums = await p.get_artist_albums(artist_id) if page == 1 else []
     return {
         "source": source,
         "artist_id": artist_id,
+        "page": page,
+        "page_size": page_size,
+        "has_more": len(songs) >= page_size,
         "songs": [s.model_dump() for s in songs],
         "albums": [a.model_dump() for a in albums],
     }
@@ -347,7 +355,8 @@ async def create_monitor(payload: MonitorCreateRequest):
     batch_quality: Optional[str] = None
     batch_allow_fb: Optional[bool] = None
 
-    # 1. If preview batch matches URL, reuse ALL original track IDs for baseline (#03)
+    # 1. If preview batch matches URL, reuse ALL original track IDs ONLY if the batch snapshot is complete (#01, #03)
+    batch_incomplete = False
     if payload.batch_id:
         async with AsyncSessionLocal() as session:
             batch = await session.get(ParseBatch, payload.batch_id)
@@ -360,13 +369,21 @@ async def create_monitor(payload: MonitorCreateRequest):
                 batch_quality = batch.quality
                 batch_allow_fb = bool(batch.allow_fallback)
                 known_ids = list(dict.fromkeys(f"{it.orig_source}:{it.orig_song_id}" for it in b_items if it.orig_song_id))
-                if known_ids:
+                if not batch.is_complete:
+                    batch_incomplete = True
+                    baseline_ok = False
+                    known_ids = []
+                    init_err = (
+                        batch.incomplete_reason
+                        or f"已获取 {len(b_items)}/{batch.expected_total or '?'} 首，清单不完整，订阅已暂停等待完整同步"
+                    )
+                elif known_ids:
                     baseline_ok = True
                 else:
                     init_err = "预览批次中无有效曲目，暂未建立基准"
 
     # 2. Otherwise parse via unified parse_any_url (handles Spotify + all enabled providers!)
-    if not baseline_ok:
+    if not baseline_ok and not batch_incomplete:
         try:
             parsed = await parse_any_url(url_clean)
             source = parsed.source

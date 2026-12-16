@@ -211,6 +211,9 @@ async def _create_batch_from_tracks(
     tracks: list[TrackItem],
     quality: str = "auto",
     allow_fallback: bool = True,
+    is_complete: bool = True,
+    expected_total: int = 0,
+    incomplete_reason: str = "",
 ) -> dict[str, Any]:
     """Run all network matching OUTSIDE the SQLite transaction with bounded concurrency (#13)."""
     batch_id = uuid.uuid4().hex[:12]
@@ -245,6 +248,9 @@ async def _create_batch_from_tracks(
             cover_url=cover_url,
             quality=quality,
             allow_fallback=allow_fallback,
+            is_complete=is_complete,
+            expected_total=expected_total or len(tracks),
+            incomplete_reason=incomplete_reason,
             status="ready",
         )
         session.add(batch)
@@ -279,7 +285,7 @@ async def preview_url(
     parsed = await parse_any_url(url)
     if not parsed.tracks:
         raise ValueError("链接解析成功但歌单曲目为空")
-    result = await _create_batch_from_tracks(
+    return await _create_batch_from_tracks(
         kind="url",
         source=parsed.source,
         name=parsed.name,
@@ -288,11 +294,10 @@ async def preview_url(
         tracks=parsed.tracks,
         quality=eff_q,
         allow_fallback=eff_fb,
+        is_complete=bool(parsed.is_complete),
+        expected_total=int(parsed.expected_total or len(parsed.tracks)),
+        incomplete_reason=parsed.incomplete_reason or "",
     )
-    result["is_complete"] = bool(parsed.is_complete)
-    result["expected_total"] = int(parsed.expected_total or len(parsed.tracks))
-    result["incomplete_reason"] = parsed.incomplete_reason or ""
-    return result
 
 
 def _parse_text_lines(text: str) -> list[TrackItem]:
@@ -371,6 +376,9 @@ async def get_parse_batch(batch_id: str) -> dict[str, Any]:
         "cover_url": batch.cover_url,
         "quality": batch.quality,
         "allow_fallback": bool(batch.allow_fallback),
+        "is_complete": bool(batch.is_complete),
+        "expected_total": int(batch.expected_total or len(items)),
+        "incomplete_reason": batch.incomplete_reason or "",
         "status": batch.status,
         "counts": counts,
         "items": [_batch_item_to_dict(it) for it in items],
@@ -550,23 +558,34 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
         parsed = await parse_any_url(url)
         current_ids = list(dict.fromkeys(f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id))
 
+        # Guard BOTH initial baseline AND ongoing incremental sync against empty/incomplete snapshots (#01)
+        if not current_ids or not parsed.is_complete:
+            msg = (
+                parsed.incomplete_reason
+                if (current_ids and not parsed.is_complete)
+                else "拉取到空歌单，本次跳过同步以保护基准"
+            )
+            prev_track_count = 0
+            async with AsyncSessionLocal() as session:
+                mon = await session.get(PlaylistMonitor, monitor_id)
+                if mon:
+                    prev_track_count = mon.track_count
+                    mon.last_synced_at = datetime.utcnow()
+                    mon.last_message = f"清单不完整（已获取 {len(current_ids)}/{parsed.expected_total or '?'} 首），已保留上次完整快照：{msg}"
+                    await session.commit()
+            return {
+                "track_count": prev_track_count if baseline_ok else len(current_ids),
+                "new_enqueued": 0,
+                "reused": 0,
+                "needs_review": 0,
+                "pending_retry": len(pending_ids),
+                "baseline_established": False,
+                "skipped_incomplete": True,
+                "message": msg,
+            }
+
         # If baseline was never established (e.g. migrated monitor or prior parse error), build baseline ONLY (#03)
         if not baseline_ok:
-            if not current_ids or not parsed.is_complete:
-                msg = parsed.incomplete_reason if (current_ids and not parsed.is_complete) else "拉取到空歌单，暂未建立基准，请稍后重试"
-                async with AsyncSessionLocal() as session:
-                    mon = await session.get(PlaylistMonitor, monitor_id)
-                    if mon:
-                        mon.last_synced_at = datetime.utcnow()
-                        mon.last_message = msg
-                        await session.commit()
-                return {
-                    "track_count": len(current_ids),
-                    "new_enqueued": 0,
-                    "needs_review": 0,
-                    "baseline_established": False,
-                    "message": msg,
-                }
 
             async with AsyncSessionLocal() as session:
                 mon = await session.get(PlaylistMonitor, monitor_id)
@@ -686,6 +705,10 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
                                 stage="订阅新增 · 待核对版本",
                                 message=matched["note"],
                                 candidates_json=json.dumps(cands, ensure_ascii=False),
+                                extra_json=json.dumps(
+                                    {"origin_source": tr.source, "origin_song_id": tr.song_id},
+                                    ensure_ascii=False,
+                                ),
                             )
                         )
                         await session.commit()

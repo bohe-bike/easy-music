@@ -35,9 +35,10 @@
           class="px-3 py-2.5 rounded-xl text-sm outline-none"
           style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
         >
+          <option value="">继承默认音质</option>
           <option value="auto">最高可用音质</option>
           <option value="flac">指定 FLAC 无损</option>
-          <option value="320k">320K MP3</option>
+          <option value="320k">指定 320K 音频</option>
         </select>
         <button @click="parseUrl" class="btn-primary px-5 py-2.5 text-sm shrink-0" :disabled="parsing || !urlInput.trim()">
           {{ parsing ? "解析中..." : "解析预览" }}
@@ -76,7 +77,21 @@
             <div>
               <div class="text-xs" style="color: var(--accent)">{{ batch.kind === "url" ? "歌单导入" : "文本导入" }}</div>
               <h2 class="text-lg font-bold">{{ batch.name }}</h2>
-              <div class="text-xs" style="color: var(--text-secondary)">共 {{ batch.counts.all }} 首</div>
+              <div class="text-xs flex flex-wrap items-center gap-2" style="color: var(--text-secondary)">
+                <span>
+                  <template v-if="batch.expected_total && batch.expected_total > batch.counts.all">
+                    已获取 {{ batch.counts.all }} / {{ batch.expected_total }} 首
+                  </template>
+                  <template v-else>共 {{ batch.counts.all }} 首</template>
+                </span>
+                <span
+                  v-if="batch.is_complete === false"
+                  class="px-1.5 py-0.5 rounded text-[11px]"
+                  style="background: var(--amber-soft); color: var(--amber)"
+                >
+                  清单不完整：{{ batch.incomplete_reason || "暂无法建立订阅基准" }}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -250,7 +265,7 @@ const downloads = useDownloadsStore();
 const activeTab = ref<"url" | "text" | "monitors">("url");
 const urlInput = ref(String(route.query.url || ""));
 const textInput = ref("");
-const quality = ref("auto");
+const quality = ref("");
 const parsing = ref(false);
 const submitting = ref(false);
 
@@ -316,7 +331,9 @@ function toggleChecked(id: string) {
 async function parseUrl() {
   parsing.value = true;
   try {
-    const res = await api.post("/api/parse/url", { url: urlInput.value.trim(), quality: quality.value });
+    const payload: Record<string, any> = { url: urlInput.value.trim() };
+    if (quality.value) payload.quality = quality.value;
+    const res = await api.post("/api/parse/url", payload);
     batch.value = res;
     filterState.value = "all";
     syncCheckedFromBatch(res);
@@ -330,7 +347,9 @@ async function parseUrl() {
 async function parseText() {
   parsing.value = true;
   try {
-    const res = await api.post("/api/parse/text", { text: textInput.value, quality: quality.value });
+    const payload: Record<string, any> = { text: textInput.value };
+    if (quality.value) payload.quality = quality.value;
+    const res = await api.post("/api/parse/text", payload);
     batch.value = res;
     filterState.value = "all";
     syncCheckedFromBatch(res);
@@ -369,14 +388,16 @@ async function onDeferVersion(itemId: string) {
   activeReviewItem.value = null;
 }
 
-async function onResearchItem(payload: { itemId: string; title: string; artist: string }) {
+async function onResearchItem(payload: { itemId: string; title: string; artist: string; allowFallbackOnce?: boolean }) {
   if (!batch.value) return;
   try {
-    const res = await api.post(`/api/parse/${batch.value.id}/research`, {
+    const body: Record<string, any> = {
       item_id: payload.itemId,
       title: payload.title,
       artist: payload.artist,
-    });
+    };
+    if (payload.allowFallbackOnce) body.allow_fallback_once = true;
+    const res = await api.post(`/api/parse/${batch.value.id}/research`, body);
     const idx = batch.value.items.findIndex((i: any) => i.id === payload.itemId);
     if (idx >= 0) batch.value.items[idx] = res.item;
     batch.value.counts = res.counts;
@@ -395,10 +416,9 @@ async function submitSelected() {
   if (!batch.value || checkedIds.value.size === 0) return;
   submitting.value = true;
   try {
-    const res = await api.post(`/api/parse/${batch.value.id}/submit`, {
-      item_ids: Array.from(checkedIds.value),
-      quality: quality.value,
-    });
+    const body: Record<string, any> = { item_ids: Array.from(checkedIds.value) };
+    if (quality.value) body.quality = quality.value;
+    const res = await api.post(`/api/parse/${batch.value.id}/submit`, body);
     await downloads.fetchSnapshot();
     app.notify(`已入队 ${res.created} 首（复用活动任务 ${res.reused} 首）`, "success");
   } catch (e: any) {

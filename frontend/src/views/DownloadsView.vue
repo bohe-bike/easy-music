@@ -92,6 +92,14 @@
                   {{ (t.actual_format || t.quality).toUpperCase() }}
                 </span>
                 <span
+                  v-if="t.origin_source && t.origin_source !== (t.resolved_source || t.source)"
+                  class="px-1.5 py-0.5 rounded text-[10px]"
+                  style="background: var(--bg-elevated); color: var(--text-muted)"
+                  :title="`原清单来源：${sourceLabel(t.origin_source)} (${t.origin_song_id})`"
+                >
+                  来自 {{ sourceLabel(t.origin_source) }}
+                </span>
+                <span
                   v-if="t.resolved_source && t.resolved_source !== t.source"
                   class="px-1.5 py-0.5 rounded text-[10px]"
                   style="background: var(--accent-soft); color: var(--accent)"
@@ -134,7 +142,7 @@
               重试
             </button>
             <button
-              v-if="t.status === 'failed'"
+              v-if="t.status === 'failed' || t.status === 'needs_review'"
               @click="openFulfillUrl(t)"
               class="btn-ghost px-2.5 py-1 text-xs"
               style="color: var(--accent); border-color: var(--accent)"
@@ -143,7 +151,7 @@
               从链接补充
             </button>
             <label
-              v-if="t.status === 'failed'"
+              v-if="t.status === 'failed' || t.status === 'needs_review'"
               class="btn-ghost px-2.5 py-1 text-xs cursor-pointer"
               title="上传本地音频文件并自动写入本曲标签与封面"
             >
@@ -151,7 +159,7 @@
               <input type="file" accept="audio/*,.flac,.mp3,.m4a,.wav,.ogg" class="hidden" @change="(e) => onUploadFulfill(t, e)" />
             </label>
             <button
-              v-if="t.status === 'failed' && t.source !== 'kw'"
+              v-if="(t.status === 'failed' || t.status === 'needs_review') && t.source !== 'kw'"
               @click="retry(t.id, 'kw')"
               class="btn-primary px-2.5 py-1 text-xs"
             >

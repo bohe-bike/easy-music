@@ -44,8 +44,12 @@
         class="w-full px-3 py-2 rounded-lg text-sm outline-none"
         style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
       />
+      <label class="flex items-center gap-2 text-xs cursor-pointer" style="color: var(--text-secondary)">
+        <input v-model="allowFallbackOnce" type="checkbox" class="accent-emerald-400" />
+        <span>仅本次允许跨源匹配（不改动批次默认策略）</span>
+      </label>
       <button
-        @click="$emit('research', { itemId: item.id, title: editTitle, artist: editArtist })"
+        @click="$emit('research', { itemId: item.id, title: editTitle, artist: editArtist, allowFallbackOnce })"
         class="btn-primary w-full py-2 text-sm"
         :disabled="!editTitle.trim()"
       >
@@ -124,7 +128,7 @@ const props = defineProps<{ item: any }>();
 defineEmits<{
   (e: "confirm", payload: { itemId: string; candidateIndex: number }): void;
   (e: "defer", itemId: string): void;
-  (e: "research", payload: { itemId: string; title: string; artist: string }): void;
+  (e: "research", payload: { itemId: string; title: string; artist: string; allowFallbackOnce?: boolean }): void;
   (e: "close"): void;
 }>();
 
@@ -132,6 +136,7 @@ const player = usePlayerStore();
 const selectedIdx = ref(0);
 const editTitle = ref(props.item.orig_title || "");
 const editArtist = ref(props.item.orig_artist || "");
+const allowFallbackOnce = ref(false);
 
 watch(
   () => props.item,
@@ -139,6 +144,7 @@ watch(
     selectedIdx.value = 0;
     editTitle.value = val?.orig_title || "";
     editArtist.value = val?.orig_artist || "";
+    allowFallbackOnce.value = false;
   }
 );
 
@@ -158,6 +164,7 @@ function previewCandidate(cand: any) {
     duration_ms: t.duration_ms,
     source: t.source,
     song_id: t.song_id,
+    version_tag: t.version_tag || cand.version_tag || "",
   });
 }
 </script>
