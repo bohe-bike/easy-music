@@ -99,16 +99,19 @@ async def _match_track_item(
     ver = extract_version_tag(orig.title, orig.version_tag)
     nk = build_norm_key(orig.title, orig.artist, ver, orig.artists)
 
+    offline_note = ""
     if nk in lib_by_key:
         lib_tr = lib_by_key[nk]
-        return {
-            "state": "in_library",
-            "checked": False,
-            "note": f"已在曲库 ({lib_tr.audio_format.upper()})",
-            "selected_candidate_json": "{}",
-            "candidates_json": "[]",
-            "library_track_id": lib_tr.id,
-        }
+        if not lib_tr.is_offline:
+            return {
+                "state": "in_library",
+                "checked": False,
+                "note": f"已在曲库 ({lib_tr.audio_format.upper()})",
+                "selected_candidate_json": "{}",
+                "candidates_json": "[]",
+                "library_track_id": lib_tr.id,
+            }
+        offline_note = "曲库记录暂时离线，可重新扫描或补档"
 
     candidates: list[TrackItem] = []
     # Preserve original downloadable source IDs including YouTube Music (#06)
@@ -167,29 +170,32 @@ async def _match_track_item(
     )
 
     if decision.status == "auto_ready" and decision.selected:
+        note_str = f"{offline_note} · {decision.reason}" if offline_note else decision.reason
         return {
             "state": "ready",
             "checked": True,
-            "note": decision.reason,
+            "note": note_str,
             "selected_candidate_json": json.dumps(decision.selected.to_dict(), ensure_ascii=False),
             "candidates_json": json.dumps([c.to_dict() for c in decision.candidates], ensure_ascii=False),
             "library_track_id": None,
         }
     if decision.status == "needs_review":
+        note_str = f"{offline_note} · {decision.reason}" if offline_note else decision.reason
         return {
             "state": "needs_review",
             "checked": False,
-            "note": decision.reason,
+            "note": note_str,
             "selected_candidate_json": json.dumps(decision.selected.to_dict(), ensure_ascii=False)
             if decision.selected
             else "{}",
             "candidates_json": json.dumps([c.to_dict() for c in decision.candidates], ensure_ascii=False),
             "library_track_id": None,
         }
+    base_reason = decision.reason or "未匹配到可下载候选"
     return {
         "state": "unmatched",
         "checked": False,
-        "note": decision.reason or "未匹配到可下载候选",
+        "note": f"{offline_note} · {base_reason}" if offline_note else base_reason,
         "selected_candidate_json": "{}",
         "candidates_json": "[]",
         "library_track_id": None,
@@ -238,6 +244,7 @@ async def _create_batch_from_tracks(
             origin_url=origin_url,
             cover_url=cover_url,
             quality=quality,
+            allow_fallback=allow_fallback,
             status="ready",
         )
         session.add(batch)
@@ -359,6 +366,7 @@ async def get_parse_batch(batch_id: str) -> dict[str, Any]:
         "origin_url": batch.origin_url,
         "cover_url": batch.cover_url,
         "quality": batch.quality,
+        "allow_fallback": bool(batch.allow_fallback),
         "status": batch.status,
         "counts": counts,
         "items": [_batch_item_to_dict(it) for it in items],
@@ -399,21 +407,21 @@ async def research_batch_item(batch_id: str, item_id: str, title: str, artist: s
         lib_rows = (await session.execute(select(LibraryTrack))).scalars().all()
         lib_by_key = {r.norm_key: r for r in lib_rows if r.norm_key}
         batch_quality = batch.quality
+        batch_allow_fb = bool(batch.allow_fallback)
 
-    _, eff_fb = await resolve_effective_prefs(None, None)
     clean_title = title.strip()
     clean_artist = artist.strip()
     ver = extract_version_tag(clean_title)
     tr = TrackItem(
-        source="text",
-        song_id="",
+        source=item.orig_source or "text",
+        song_id=item.orig_song_id or "",
         title=clean_title,
         artist=clean_artist,
         album=item.orig_album,
         duration_ms=item.orig_duration_ms,
         version_tag=ver,
     )
-    matched = await _match_track_item(tr, lib_by_key, quality=batch_quality, allow_fallback=True if eff_fb else True)
+    matched = await _match_track_item(tr, lib_by_key, quality=batch_quality, allow_fallback=batch_allow_fb)
 
     async with AsyncSessionLocal() as session:
         db_item = await session.get(ParseBatchItem, item_id)
@@ -452,11 +460,12 @@ async def submit_batch_items(batch_id: str, item_ids: list[str], quality: Option
             )
         ).scalars().all()
         batch_q = batch.quality
+        batch_allow_fb = bool(batch.allow_fallback)
 
     if not items:
         raise ValueError("所选曲目中没有处于「可入队」状态的项，请先完成版本核对")
 
-    eff_q, eff_fb = await resolve_effective_prefs(quality or batch_q, None)
+    eff_q, eff_fb = await resolve_effective_prefs(quality or batch_q, batch_allow_fb)
 
     created = 0
     reused = 0
@@ -524,10 +533,19 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
             allow_fb = mon.cross_source_fallback
 
         parsed = await parse_any_url(url)
-        current_ids = [f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id]
+        current_ids = list(dict.fromkeys(f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id))
 
         # If baseline was never established (e.g. migrated monitor or prior parse error), build baseline ONLY (#03)
         if not baseline_ok:
+            if not current_ids:
+                async with AsyncSessionLocal() as session:
+                    mon = await session.get(PlaylistMonitor, monitor_id)
+                    if mon:
+                        mon.last_synced_at = datetime.utcnow()
+                        mon.last_message = "拉取到空歌单，暂未建立基准，请稍后重试"
+                        await session.commit()
+                return {"track_count": 0, "new_enqueued": 0, "needs_review": 0, "baseline_established": False}
+
             async with AsyncSessionLocal() as session:
                 mon = await session.get(PlaylistMonitor, monitor_id)
                 if mon:
@@ -536,20 +554,26 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
                     mon.known_track_ids_json = json.dumps(current_ids, ensure_ascii=False)
                     mon.pending_tracks_json = "[]"
                     mon.baseline_initialized = True
-                    mon.track_count = len(parsed.tracks)
+                    mon.track_count = len(current_ids)
                     mon.last_new_count = 0
                     mon.last_review_count = 0
                     mon.last_synced_at = datetime.utcnow()
-                    mon.last_message = f"已建立基准（共 {len(parsed.tracks)} 首），今后仅同步新增"
+                    mon.last_message = f"已建立基准（共 {len(current_ids)} 首），今后仅同步新增"
                     await session.commit()
-            return {"track_count": len(parsed.tracks), "new_enqueued": 0, "needs_review": 0, "baseline_established": True}
+            return {"track_count": len(current_ids), "new_enqueued": 0, "needs_review": 0, "baseline_established": True}
 
-        # Process newly added tracks PLUS previously unmatched pending tracks (#04)
-        to_process = [
-            t
-            for t in parsed.tracks
-            if t.song_id and (f"{t.source}:{t.song_id}" not in known_ids or f"{t.source}:{t.song_id}" in pending_ids)
-        ]
+        # Process newly added tracks PLUS previously unmatched pending tracks, deduplicated by (source, song_id) (#04)
+        to_process: list[TrackItem] = []
+        seen_tids: set[str] = set()
+        for t in parsed.tracks:
+            if not t.song_id:
+                continue
+            tid = f"{t.source}:{t.song_id}"
+            if tid in seen_tids:
+                continue
+            if tid not in known_ids or tid in pending_ids:
+                seen_tids.add(tid)
+                to_process.append(t)
 
         async with AsyncSessionLocal() as session:
             lib_rows = (await session.execute(select(LibraryTrack))).scalars().all()
@@ -564,6 +588,14 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
 
         for tr in to_process:
             tid = f"{tr.source}:{tr.song_id}"
+            ver = extract_version_tag(tr.title, tr.version_tag)
+            nk = build_norm_key(tr.title, tr.artist, ver, tr.artists)
+            lib_tr = lib_by_key.get(nk)
+            if lib_tr and lib_tr.is_offline:
+                # Track exists in DB but storage is currently offline: keep pending, do not mark handled or re-download
+                still_pending.add(tid)
+                continue
+
             matched = await _match_track_item(
                 tr, lib_by_key, quality=quality, allow_fallback=allow_fb, search_cache=search_cache
             )
@@ -596,28 +628,42 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
                         reused += 1
                     handled_now.add(tid)
             elif matched["state"] == "needs_review":
-                # Persist review item as a needs_review DownloadTask so user can confirm in DownloadsView (#04)
+                # Persist review item as a needs_review DownloadTask (deduplicated by active source+song_id) (#04)
                 cands = json.loads(matched["candidates_json"] or "[]")
                 async with AsyncSessionLocal() as session:
-                    session.add(
-                        DownloadTask(
-                            source=tr.source,
-                            song_id=tr.song_id,
-                            title=tr.title,
-                            artist=tr.artist,
-                            album=tr.album,
-                            cover_url=tr.cover_url,
-                            duration_ms=tr.duration_ms,
-                            quality=quality,
-                            allow_fallback=allow_fb,
-                            status="needs_review",
-                            stage="订阅新增 · 待核对版本",
-                            message=matched["note"],
-                            candidates_json=json.dumps(cands, ensure_ascii=False),
+                    existing_review = (
+                        await session.execute(
+                            select(DownloadTask).where(
+                                DownloadTask.source == tr.source,
+                                DownloadTask.song_id == tr.song_id,
+                                DownloadTask.status == "needs_review",
+                            )
                         )
-                    )
-                    await session.commit()
-                review_cnt += 1
+                    ).scalars().first()
+                    if existing_review:
+                        existing_review.candidates_json = json.dumps(cands, ensure_ascii=False)
+                        existing_review.message = matched["note"]
+                        await session.commit()
+                    else:
+                        session.add(
+                            DownloadTask(
+                                source=tr.source,
+                                song_id=tr.song_id,
+                                title=tr.title,
+                                artist=tr.artist,
+                                album=tr.album,
+                                cover_url=tr.cover_url,
+                                duration_ms=tr.duration_ms,
+                                quality=quality,
+                                allow_fallback=allow_fb,
+                                status="needs_review",
+                                stage="订阅新增 · 待核对版本",
+                                message=matched["note"],
+                                candidates_json=json.dumps(cands, ensure_ascii=False),
+                            )
+                        )
+                        await session.commit()
+                        review_cnt += 1
                 handled_now.add(tid)
             else:
                 # Temporary match failure -> keep in pending so next sync retries (#04)

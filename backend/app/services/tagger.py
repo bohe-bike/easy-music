@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import struct
+import wave
 from pathlib import Path
 from typing import Any, Optional
 
@@ -86,6 +88,91 @@ def _detect_mutagen_format(audio: Any) -> str:
     return ""
 
 
+def _verify_container_integrity(file_path: Path, real_fmt: str, actual_size: int, duration_ms: int, bitrate_kbps: int) -> Optional[str]:
+    """Verify container/payload completeness beyond header-only duration (catches truncated WAV/MP4/MP3)."""
+    if real_fmt == "wav":
+        try:
+            with open(file_path, "rb") as f:
+                riff_hdr = f.read(12)
+                if len(riff_hdr) < 12 or riff_hdr[:4] != b"RIFF" or riff_hdr[8:12] != b"WAVE":
+                    return "WAV 文件头损坏"
+                riff_size = struct.unpack("<I", riff_hdr[4:8])[0]
+                if riff_size + 8 > actual_size + 16:
+                    return f"WAV 文件被截断（头部声明 {riff_size + 8} 字节，实际仅 {actual_size} 字节）"
+                # Walk chunks to verify declared `data` chunk fits inside the actual file
+                found_data = False
+                pos = 12
+                while pos + 8 <= actual_size:
+                    f.seek(pos)
+                    ch = f.read(8)
+                    if len(ch) < 8:
+                        break
+                    cid, csize = ch[:4], struct.unpack("<I", ch[4:8])[0]
+                    if cid == b"data":
+                        found_data = True
+                        if pos + 8 + csize > actual_size:
+                            return f"WAV 音频数据被截断（声明 {csize} 字节，实际仅 {max(0, actual_size - pos - 8)} 字节）"
+                        break
+                    pos += 8 + csize + (csize & 1)
+                if not found_data:
+                    return "WAV 缺少有效音频数据块"
+
+            with wave.open(str(file_path), "rb") as wf:
+                nframes = wf.getnframes()
+                nchannels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                if nframes <= 0 or framerate <= 0 or nchannels <= 0 or sampwidth <= 0:
+                    return "WAV 音频帧参数异常"
+                frame_bytes = nchannels * sampwidth
+                expected_pcm = nframes * frame_bytes
+                if actual_size < 44 + int(expected_pcm * 0.98):
+                    return "WAV 音频内容不完整，疑似下载截断"
+                # Seek to the final frame and verify it is actually readable
+                wf.setpos(max(0, nframes - 1))
+                tail = wf.readframes(1)
+                if len(tail) < frame_bytes:
+                    return "WAV 尾帧不可读，文件已截断"
+        except Exception as exc:
+            return f"WAV 完整性校验失败: {exc}"
+
+    elif real_fmt == "m4a":
+        try:
+            with open(file_path, "rb") as f:
+                pos = 0
+                found_mdat = False
+                while pos + 8 <= actual_size:
+                    f.seek(pos)
+                    hdr = f.read(8)
+                    if len(hdr) < 8:
+                        break
+                    size, atom = struct.unpack(">I4s", hdr)
+                    if size == 1:
+                        ext_hdr = f.read(8)
+                        if len(ext_hdr) < 8:
+                            return "MP4/M4A 原子头损坏"
+                        size = struct.unpack(">Q", ext_hdr)[0]
+                    elif size == 0:
+                        size = actual_size - pos
+                    if size < 8 or pos + size > actual_size:
+                        return "MP4/M4A 容器数据被截断"
+                    if atom == b"mdat":
+                        found_mdat = True
+                    pos += size
+                if not found_mdat:
+                    return "MP4/M4A 缺少音频媒体数据块"
+        except Exception as exc:
+            return f"MP4/M4A 完整性校验失败: {exc}"
+
+    elif real_fmt == "mp3":
+        if duration_ms >= 10_000 and bitrate_kbps >= 32:
+            expected_audio_bytes = int((bitrate_kbps * 1000 / 8) * (duration_ms / 1000))
+            if actual_size < int(expected_audio_bytes * 0.65):
+                return f"MP3 音频数据疑似截断（实际 {actual_size} 字节，远低于预期约 {expected_audio_bytes} 字节）"
+
+    return None
+
+
 def verify_audio_file(
     file_path: Path,
     expected_duration_ms: int = 0,
@@ -128,6 +215,10 @@ def verify_audio_file(
         bitrate_kbps = int(getattr(audio.info, "bitrate", 0) // 1000)
         if duration_ms < 5_000:
             return False, {"reason": f"音频时长异常 ({duration_ms // 1000}s)"}
+
+        integrity_err = _verify_container_integrity(file_path, real_fmt, actual_size, duration_ms, bitrate_kbps)
+        if integrity_err:
+            return False, {"reason": integrity_err}
 
         # Strict duration tolerance: max(3s, expected * 2%) (#02)
         if expected_duration_ms > 0:

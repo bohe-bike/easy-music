@@ -54,6 +54,12 @@ async def init_db() -> None:
         if "is_offline" not in lib_col_names:
             await conn.execute(text("ALTER TABLE library_tracks ADD COLUMN is_offline BOOLEAN DEFAULT 0"))
 
+        # Safe additive migration for persisting batch allow_fallback preference
+        pb_cols = (await conn.execute(text("PRAGMA table_info(parse_batches)"))).fetchall()
+        pb_col_names = {c[1] for c in pb_cols}
+        if "allow_fallback" not in pb_col_names:
+            await conn.execute(text("ALTER TABLE parse_batches ADD COLUMN allow_fallback BOOLEAN DEFAULT 1"))
+
 
 async def get_db():
     async with AsyncSessionLocal() as session:

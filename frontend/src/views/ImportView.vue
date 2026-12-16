@@ -420,21 +420,24 @@ async function loadMonitors() {
 async function saveAsMonitor(syncMode: "future_only" | "import_selected" = "future_only") {
   if (!batch.value?.origin_url) return;
   try {
-    await api.post("/api/monitors", {
+    const res = await api.post("/api/monitors", {
       url: batch.value.origin_url,
       name: batch.value.name,
-      quality: quality.value,
       sync_mode: syncMode,
       batch_id: batch.value.id,
       selected_item_ids: syncMode === "import_selected" ? Array.from(checkedIds.value) : [],
     });
     await loadMonitors();
-    app.notify(
-      syncMode === "future_only"
-        ? `已保存订阅「${batch.value.name}」（已建立基准，仅同步今后新增）`
-        : `已保存订阅「${batch.value.name}」并导入所选曲目`,
-      "success"
-    );
+    if (!res?.baseline_initialized) {
+      app.notify(`订阅「${batch.value.name}」已保存，但初始化基准未完成（已暂停），请稍后手动同步`, "error");
+    } else {
+      app.notify(
+        syncMode === "future_only"
+          ? `已保存订阅「${batch.value.name}」（已建立基准，仅同步今后新增）`
+          : `已保存订阅「${batch.value.name}」并导入所选曲目`,
+        "success"
+      );
+    }
   } catch (e: any) {
     app.notify(e?.message || "保存订阅失败", "error");
   }

@@ -102,14 +102,14 @@ class ParseResearchItemRequest(BaseModel):
 
 class ParseSubmitRequest(BaseModel):
     item_ids: list[str]
-    quality: str = "auto"
+    quality: Optional[str] = None
 
 
 class MonitorCreateRequest(BaseModel):
     url: str
     name: str = ""
-    quality: str = "auto"
-    cross_source_fallback: bool = True
+    quality: Optional[str] = None
+    cross_source_fallback: Optional[bool] = None
     interval_minutes: int = 120
     sync_mode: str = "future_only"  # future_only | import_selected
     selected_item_ids: list[str] = Field(default_factory=list)

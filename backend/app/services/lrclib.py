@@ -66,7 +66,7 @@ async def fetch_lrclib_lyric(
                 if r_ver.lower() != orig_ver.lower():
                     continue
                 r_dur_ms = int(float(row.get("duration") or 0) * 1000)
-                if duration_ms > 0 and r_dur_ms > 0 and abs(r_dur_ms - duration_ms) > 12000:
+                if duration_ms > 0 and r_dur_ms > 0 and abs(r_dur_ms - duration_ms) > 5000:
                     continue
                 return synced
     except Exception:

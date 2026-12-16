@@ -29,6 +29,7 @@ from app.services.parser import (
     preview_text,
     preview_url,
     research_batch_item,
+    resolve_effective_prefs,
     select_item_version,
     submit_batch_items,
     sync_monitor,
@@ -72,9 +73,13 @@ async def search_music(
 
         songs, total = await provider.search_songs(q, page=page, page_size=page_size)
         has_more = (page * page_size) < total
-        # Mark tracks already in local library
+        # Mark tracks already in local library (exclude offline/unmounted tracks)
         async with AsyncSessionLocal() as session:
-            lib_rows = (await session.execute(select(LibraryTrack.norm_key, LibraryTrack.id))).all()
+            lib_rows = (
+                await session.execute(
+                    select(LibraryTrack.norm_key, LibraryTrack.id).where(LibraryTrack.is_offline == False)  # noqa: E712
+                )
+            ).all()
             lib_map = {nk: lid for nk, lid in lib_rows if nk}
 
         out = []
@@ -122,10 +127,17 @@ async def album_detail(source: str, album_id: str):
 
 
 @router.get("/lyric/{source}/{song_id}", dependencies=[Depends(require_auth)])
-async def get_song_lyric(source: str, song_id: str, title: str = "", artist: str = ""):
+async def get_song_lyric(
+    source: str,
+    song_id: str,
+    title: str = "",
+    artist: str = "",
+    duration_ms: int = Query(default=0),
+    version_tag: str = Query(default=""),
+):
     p = registry.get(source)
     lrc = ""
-    if p:
+    if p and registry.is_enabled(source):
         try:
             lrc = await p.get_lyric(song_id)
         except Exception:
@@ -133,13 +145,13 @@ async def get_song_lyric(source: str, song_id: str, title: str = "", artist: str
     if not lrc and title and source != "kw" and registry.is_enabled("kw"):
         try:
             found, _ = await registry.kw.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
-            dec = evaluate_candidates(title, artist, "", 0, "", found, requested_quality="auto")
-            if dec.selected and dec.selected.title_exact and dec.selected.artist_exact:
+            dec = evaluate_candidates(title, artist, "", duration_ms, version_tag, found, requested_quality="auto")
+            if dec.status == "auto_ready" and dec.selected:
                 lrc = await registry.kw.get_lyric(dec.selected.track.song_id)
         except Exception:
             pass
     if not lrc and title:
-        lrc = await fetch_lrclib_lyric(title, artist)
+        lrc = await fetch_lrclib_lyric(title, artist, duration_ms=duration_ms, version_tag=version_tag)
     return {"lyric": lrc}
 
 
@@ -152,6 +164,7 @@ async def proxy_online_stream(
     title: str = Query(default=""),
     artist: str = Query(default=""),
     duration_ms: int = Query(default=0),
+    version_tag: str = Query(default=""),
 ):
     """Stream online preview audio through backend using unified proxy client & verified fallback (#07, #10)."""
     p = registry.get(source)
@@ -162,12 +175,12 @@ async def proxy_online_stream(
         except Exception:
             stream_res = None
 
-    # Auto-fallback to Kuwo using matcher verification instead of blind found[0] (#07)
+    # Auto-fallback to Kuwo ONLY on strict auto_ready match (rejects Live/Remix/duration mismatch) (#07)
     if (not stream_res or stream_res.is_trial) and title and source != "kw" and registry.is_enabled("kw"):
         try:
             found, _ = await registry.kw.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
-            dec = evaluate_candidates(title, artist, "", duration_ms, "", found, requested_quality="auto")
-            if dec.selected and dec.selected.title_exact and dec.selected.artist_exact:
+            dec = evaluate_candidates(title, artist, "", duration_ms, version_tag, found, requested_quality="auto")
+            if dec.status == "auto_ready" and dec.selected:
                 alt = await registry.kw.get_stream_url(dec.selected.track.song_id, quality="320k")
                 if alt and alt.url:
                     stream_res = alt
@@ -325,6 +338,8 @@ async def create_monitor(payload: MonitorCreateRequest):
     name = payload.name.strip()
     baseline_ok = False
     init_err = ""
+    batch_quality: Optional[str] = None
+    batch_allow_fb: Optional[bool] = None
 
     # 1. If preview batch matches URL, reuse ALL original track IDs for baseline (#03)
     if payload.batch_id:
@@ -336,8 +351,13 @@ async def create_monitor(payload: MonitorCreateRequest):
                 ).scalars().all()
                 source = batch.source
                 name = name or batch.name
-                known_ids = [f"{it.orig_source}:{it.orig_song_id}" for it in b_items if it.orig_song_id]
-                baseline_ok = True
+                batch_quality = batch.quality
+                batch_allow_fb = bool(batch.allow_fallback)
+                known_ids = list(dict.fromkeys(f"{it.orig_source}:{it.orig_song_id}" for it in b_items if it.orig_song_id))
+                if known_ids:
+                    baseline_ok = True
+                else:
+                    init_err = "预览批次中无有效曲目，暂未建立基准"
 
     # 2. Otherwise parse via unified parse_any_url (handles Spotify + all enabled providers!)
     if not baseline_ok:
@@ -345,22 +365,32 @@ async def create_monitor(payload: MonitorCreateRequest):
             parsed = await parse_any_url(url_clean)
             source = parsed.source
             name = name or parsed.name
-            known_ids = [f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id]
-            baseline_ok = True
+            known_ids = list(dict.fromkeys(f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id))
+            if known_ids:
+                baseline_ok = True
+                init_err = ""
+            else:
+                baseline_ok = False
+                init_err = "歌单解析结果为空，暂未建立基准（请确认歌单非空后手动同步）"
         except Exception as exc:
             init_err = str(exc)
             baseline_ok = False
 
+    eff_quality, eff_fallback = await resolve_effective_prefs(
+        payload.quality if payload.quality is not None else batch_quality,
+        payload.cross_source_fallback if payload.cross_source_fallback is not None else batch_allow_fb,
+    )
+
     if payload.sync_mode == "import_selected" and payload.batch_id and payload.selected_item_ids:
-        await submit_batch_items(payload.batch_id, payload.selected_item_ids, quality=payload.quality)
+        await submit_batch_items(payload.batch_id, payload.selected_item_ids, quality=eff_quality)
 
     async with AsyncSessionLocal() as session:
         mon = PlaylistMonitor(
             name=name or "歌单订阅",
             url=url_clean,
             source=source,
-            quality=payload.quality,
-            cross_source_fallback=payload.cross_source_fallback,
+            quality=eff_quality,
+            cross_source_fallback=eff_fallback,
             enabled=baseline_ok,  # Keep paused if initial baseline parse failed (#03)
             interval_minutes=max(15, payload.interval_minutes),
             known_track_ids_json=json.dumps(known_ids, ensure_ascii=False),

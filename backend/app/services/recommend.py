@@ -55,7 +55,9 @@ def rec_to_dict(r: DailyRecommendation, in_library_keys: set[str]) -> dict[str, 
 
 async def _load_library_profile() -> tuple[list[tuple[str, int]], list[LibraryTrack], set[str], set[str]]:
     async with AsyncSessionLocal() as session:
-        tracks = (await session.execute(select(LibraryTrack))).scalars().all()
+        tracks = (
+            await session.execute(select(LibraryTrack).where(LibraryTrack.is_offline == False))  # noqa: E712
+        ).scalars().all()
         disliked = set((await session.execute(select(DislikedTrack.norm_key))).scalars().all())
 
     artist_counter: Counter[str] = Counter()

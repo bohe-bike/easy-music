@@ -98,6 +98,7 @@ export const usePlayerStore = defineStore("player", () => {
       quality: tr.quality || "320k",
       title: tr.title,
       artist: tr.artist,
+      duration_ms: String(tr.duration_ms || 0),
     });
     return api.withTokenQuery(`/api/stream/${tr.source || "kw"}/${tr.song_id}?${qs.toString()}`);
   }
@@ -110,7 +111,11 @@ export const usePlayerStore = defineStore("player", () => {
       if (tr.local_id) {
         res = await api.get(`/api/library/${tr.local_id}/lyric`);
       } else {
-        const qs = new URLSearchParams({ title: tr.title, artist: tr.artist });
+        const qs = new URLSearchParams({
+          title: tr.title,
+          artist: tr.artist,
+          duration_ms: String(tr.duration_ms || 0),
+        });
         res = await api.get(`/api/lyric/${tr.source || "kw"}/${tr.song_id}?${qs.toString()}`);
       }
       lyricLines.value = parseLrc(res.lyric || "");

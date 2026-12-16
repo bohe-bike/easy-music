@@ -88,7 +88,9 @@ async def create_http_client(
         "follow_redirects": follow_redirects,
     }
     if overseas or (url_hint and is_overseas_url(url_hint)):
-        proxy = await get_overseas_proxy()
-        if proxy:
-            kwargs["proxy"] = proxy
+        info = await get_overseas_proxy_info()
+        if info["mode"] == "direct":
+            kwargs["trust_env"] = False
+        elif info["effective_url"]:
+            kwargs["proxy"] = info["effective_url"]
     return httpx.AsyncClient(**kwargs)

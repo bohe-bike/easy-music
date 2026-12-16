@@ -226,7 +226,7 @@
     <div v-if="search.page > 1 || search.hasMore" class="flex items-center justify-center gap-3 pt-2">
       <button @click="search.runSearch(search.page - 1)" class="btn-ghost px-3 py-1.5 text-xs" :disabled="search.page <= 1">上一页</button>
       <span class="text-xs" style="color: var(--text-secondary)">
-        第 {{ search.page }} 页<template v-if="search.total > search.results.length"> · 共 {{ search.total }} 条</template>
+        第 {{ search.page }} 页<template v-if="search.activeSource !== 'ytmusic' && search.total > search.results.length"> · 共 {{ search.total }} 条</template>
       </span>
       <button
         @click="search.runSearch(search.page + 1)"
@@ -266,7 +266,7 @@
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <button @click="playSong(tr)" class="p-1.5 rounded-lg hover:bg-white/10"><Play class="w-4 h-4" /></button>
-              <button @click="downloadSong(tr, 'auto')" class="p-1.5 rounded-lg hover:bg-white/10" style="color: var(--accent)">
+              <button @click="downloadSong(tr)" class="p-1.5 rounded-lg hover:bg-white/10" style="color: var(--accent)">
                 <Download class="w-4 h-4" />
               </button>
             </div>
@@ -389,8 +389,7 @@ async function downloadAllDrawer() {
       album: t.album,
       cover_url: t.cover_url || "",
       duration_ms: t.duration_ms || 0,
-      quality: "auto",
-      allow_fallback: true,
+      version_tag: t.version_tag || "",
     })),
   });
   app.notify(`已提交 ${res.created} 首下载任务`, "success");

@@ -35,6 +35,38 @@ MAX_RETRIES = 2
 LOSSLESS_FORMATS = {"flac", "wav", "ape", "alac"}
 
 
+def _parse_bitrate_kbps(bitrate_str: str) -> int:
+    if not bitrate_str:
+        return 0
+    digits = "".join(ch for ch in str(bitrate_str) if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _normalize_quality_code(audio_format: str, bitrate_str: str) -> str:
+    fmt = (audio_format or "").lstrip(".").lower()
+    if fmt in LOSSLESS_FORMATS:
+        return "flac"
+    kbps = _parse_bitrate_kbps(bitrate_str)
+    if kbps >= 256:
+        return "320k"
+    if kbps > 0:
+        return "128k"
+    return "auto"
+
+
+def _non_colliding_path(base_path: Path) -> Path:
+    """Never silently overwrite an existing audio file; pick a non-colliding sibling name."""
+    if not base_path.exists():
+        return base_path
+    stem = base_path.stem
+    suffix = base_path.suffix
+    for i in range(2, 100):
+        cand = base_path.with_name(f"{stem} ({i}){suffix}")
+        if not cand.exists():
+            return cand
+    return base_path.with_name(f"{stem} ({uuid.uuid4().hex[:6]}){suffix}")
+
+
 class DurationMismatchError(Exception):
     """Raised when a manual supplement file differs clearly from the task's expected duration."""
 
@@ -135,11 +167,12 @@ class DownloadManager:
 
             idem_key = f"{nk}|{eff_quality}"
 
-            # Check active task dedup (also dedup same recording regardless of auto vs 320k, #01)
+            # Only reuse an active task when quality AND allow_fallback match (never relax flac/no-fallback to auto/fallback)
             existing = (
                 await session.execute(
                     select(DownloadTask).where(
-                        DownloadTask.idempotency_key.in_([idem_key, f"{nk}|auto"]),
+                        DownloadTask.idempotency_key == idem_key,
+                        DownloadTask.allow_fallback == eff_fallback,
                         DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
                     )
                 )
@@ -272,26 +305,61 @@ class DownloadManager:
             audio_path = Path(settings.music_dir) / task.file_path
             if not audio_path.exists():
                 return None
-            provider = registry.get(task.resolved_source or task.source)
-            lrc = ""
-            if provider:
-                lrc = await provider.get_lyric(task.resolved_song_id or task.song_id)
-            if not lrc:
-                # Try kuwo fallback for lyric
-                kw = registry.get("kw")
-                if kw:
-                    songs, _ = await kw.search_songs(f"{task.title} {task.artist}", page=1, page_size=3)
-                    if songs:
-                        lrc = await kw.get_lyric(songs[0].song_id)
-            if not lrc:
-                # Global LRCLIB fallback for overseas/foreign tracks
-                lrc = await fetch_lrclib_lyric(task.title, task.artist, task.album, task.duration_ms)
-            if lrc:
-                lrc_path = audio_path.with_suffix(".lrc")
-                lrc_path.write_text(lrc, encoding="utf-8")
+
+            lrc_path = audio_path.with_suffix(".lrc")
+            # Protect existing non-empty manual .lrc before querying any remote source
+            if lrc_path.exists() and lrc_path.stat().st_size > 0:
                 task.status = "completed"
                 task.stage = "已完成"
-                task.message = "歌词补全成功"
+                task.message = "已保留现有本地歌词文件"
+                await session.commit()
+                await register_downloaded_file(audio_path, task.resolved_source or task.source, task.resolved_song_id or task.song_id)
+                d = task_to_dict(task)
+                event_bus.publish("task_update", d)
+                return d
+
+            src_name = task.resolved_source or task.source
+            provider = registry.get(src_name) if registry.is_enabled(src_name) else None
+            lrc = ""
+            if provider:
+                try:
+                    lrc = await provider.get_lyric(task.resolved_song_id or task.song_id)
+                except Exception:
+                    lrc = ""
+            if not lrc and registry.is_enabled("kw"):
+                # Verified Kuwo fallback only — never blindly grab songs[0]
+                kw = registry.get("kw")
+                if kw:
+                    try:
+                        songs, _ = await kw.search_songs(f"{task.title} {task.artist}", page=1, page_size=5)
+                        clean_ver = "" if task.version_tag in ("录音室版", "原版") else task.version_tag
+                        dec = evaluate_candidates(
+                            orig_title=task.title,
+                            orig_artist=task.artist,
+                            orig_album=task.album,
+                            orig_duration_ms=task.duration_ms,
+                            orig_version_tag=clean_ver,
+                            raw_candidates=songs,
+                            requested_quality="auto",
+                        )
+                        if dec.status == "auto_ready" and dec.selected:
+                            lrc = await kw.get_lyric(dec.selected.track.song_id)
+                    except Exception:
+                        lrc = ""
+            if not lrc:
+                # Global LRCLIB fallback for overseas/foreign tracks
+                lrc = await fetch_lrclib_lyric(
+                    task.title, task.artist, task.album, task.duration_ms, task.version_tag
+                )
+            if lrc:
+                async with reserve_target_path(lrc_path):
+                    if not (lrc_path.exists() and lrc_path.stat().st_size > 0):
+                        lrc_path.write_text(lrc, encoding="utf-8")
+                        task.message = "歌词补全成功"
+                    else:
+                        task.message = "已保留现有本地歌词文件"
+                task.status = "completed"
+                task.stage = "已完成"
                 await session.commit()
                 await register_downloaded_file(audio_path, task.resolved_source or task.source, task.resolved_song_id or task.song_id)
             else:
@@ -369,58 +437,59 @@ class DownloadManager:
                 uid = uuid.uuid4().hex[:8]
                 part_path = target_path.with_name(f".{target_path.stem}.{uid}.part")
 
-                async with reserve_target_path(target_path):
-                    async with await create_http_client(
-                        overseas=is_overseas_url(media_url),
-                        url_hint=str(info["url"]),
-                        timeout=httpx.Timeout(20.0, read=120.0),
-                        headers=headers,
-                    ) as client:
-                        async with client.stream("GET", str(info["url"])) as resp:
-                            resp.raise_for_status()
-                            with open(part_path, "wb") as f:
-                                async for chunk in resp.aiter_bytes(65536):
-                                    f.write(chunk)
+                async with await create_http_client(
+                    overseas=is_overseas_url(media_url),
+                    url_hint=str(info["url"]),
+                    timeout=httpx.Timeout(20.0, read=120.0),
+                    headers=headers,
+                ) as client:
+                    async with client.stream("GET", str(info["url"])) as resp:
+                        resp.raise_for_status()
+                        with open(part_path, "wb") as f:
+                            async for chunk in resp.aiter_bytes(65536):
+                                f.write(chunk)
 
-                    # Verify readable audio first, then compare with original duration (#P1-01).
-                    ok, vinfo = await asyncio.to_thread(verify_audio_file, part_path, 0, "", 0)
-                    if not ok:
-                        part_path.unlink(missing_ok=True)
-                        raise ValueError(f"音频文件校验失败：{vinfo.get('reason')}")
+                # Verify readable & intact audio first, then compare with original duration (#P1-01).
+                ok, vinfo = await asyncio.to_thread(verify_audio_file, part_path, 0, "", 0)
+                if not ok:
+                    part_path.unlink(missing_ok=True)
+                    raise ValueError(f"音频文件校验失败：{vinfo.get('reason')}")
 
-                    actual_duration_ms = int(vinfo.get("duration_ms") or 0)
-                    duration_note = ""
-                    if task.duration_ms > 0 and actual_duration_ms > 0:
-                        tolerance_ms = duration_tolerance_ms(task.duration_ms)
-                        if abs(actual_duration_ms - task.duration_ms) > tolerance_ms:
-                            if not confirm_duration:
-                                part_path.unlink(missing_ok=True)
-                                raise DurationMismatchError(task.duration_ms, actual_duration_ms, tolerance_ms)
-                            duration_note = (
-                                f"已确认时长差异（原曲 {task.duration_ms // 1000}s / 实际 {actual_duration_ms // 1000}s）"
-                            )
-
-                    real_fmt = str(vinfo.get("format") or ext).lower()
-                    if real_fmt and target_path.suffix.lstrip(".").lower() != real_fmt:
-                        target_path = target_path.with_suffix(f".{real_fmt}")
-
-                    cover_bytes: Optional[bytes] = None
-                    if task.cover_url:
-                        try:
-                            async with await create_http_client(url_hint=task.cover_url, timeout=10.0) as client:
-                                cr = await client.get(task.cover_url)
-                                if cr.status_code == 200 and len(cr.content) > 1000:
-                                    cover_bytes = cr.content
-                        except Exception:
-                            pass
-
-                    lyric_text = ""
-                    if dl_lyric:
-                        lyric_text = await fetch_lrclib_lyric(
-                            task.title, task.artist, task.album, task.duration_ms, task.version_tag
+                actual_duration_ms = int(vinfo.get("duration_ms") or 0)
+                duration_note = ""
+                if task.duration_ms > 0 and actual_duration_ms > 0:
+                    tolerance_ms = duration_tolerance_ms(task.duration_ms)
+                    if abs(actual_duration_ms - task.duration_ms) > tolerance_ms:
+                        if not confirm_duration:
+                            part_path.unlink(missing_ok=True)
+                            raise DurationMismatchError(task.duration_ms, actual_duration_ms, tolerance_ms)
+                        duration_note = (
+                            f"已确认时长差异（原曲 {task.duration_ms // 1000}s / 实际 {actual_duration_ms // 1000}s）"
                         )
 
-                    tagged_tmp = target_path.with_name(f".{target_path.stem}.{uid}.tmp{target_path.suffix}")
+                real_fmt = str(vinfo.get("format") or ext).lower()
+                desired_path = target_path.with_suffix(f".{real_fmt}") if real_fmt else target_path
+
+                cover_bytes: Optional[bytes] = None
+                if task.cover_url:
+                    try:
+                        async with await create_http_client(url_hint=task.cover_url, timeout=10.0) as client:
+                            cr = await client.get(task.cover_url)
+                            if cr.status_code == 200 and len(cr.content) > 1000:
+                                cover_bytes = cr.content
+                    except Exception:
+                        pass
+
+                lyric_text = ""
+                if dl_lyric:
+                    lyric_text = await fetch_lrclib_lyric(
+                        task.title, task.artist, task.album, task.duration_ms, task.version_tag
+                    )
+
+                # Lock the TRUE final path and never silently overwrite an existing file
+                async with reserve_target_path(desired_path):
+                    final_path = _non_colliding_path(desired_path)
+                    tagged_tmp = final_path.with_name(f".{final_path.stem}.{uid}.tmp{final_path.suffix}")
                     os.replace(part_path, tagged_tmp)
                     part_path = tagged_tmp
                     try:
@@ -436,24 +505,28 @@ class DownloadManager:
                     except Exception:
                         pass
 
-                    os.replace(tagged_tmp, target_path)
+                    os.replace(tagged_tmp, final_path)
                     part_path = None
-                    if dl_lyric and lyric_text:
-                        lrc_target = target_path.with_suffix(".lrc")
-                        if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
-                            lrc_target.write_text(lyric_text, encoding="utf-8")
+                    try:
+                        if dl_lyric and lyric_text:
+                            lrc_target = final_path.with_suffix(".lrc")
+                            if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
+                                lrc_target.write_text(lyric_text, encoding="utf-8")
 
-                    task.resolved_source = "custom_url"
-                    task.actual_format = real_fmt
-                    task.actual_bitrate = f"{vinfo.get('bitrate_kbps', 0)}k" if vinfo.get("bitrate_kbps") else ""
-                    task.file_path = target_path.relative_to(Path(settings.music_dir)).as_posix()
-                    task.file_size = target_path.stat().st_size
-                    task.progress = 100
-                    task.status = "completed"
-                    task.stage = "已从自定义链接补充入库"
-                    task.message = duration_note
-                    await session.commit()
-                    await register_downloaded_file(target_path, "custom_url", task.song_id)
+                        task.resolved_source = "custom_url"
+                        task.actual_format = real_fmt
+                        task.actual_bitrate = f"{vinfo.get('bitrate_kbps', 0)}k" if vinfo.get("bitrate_kbps") else ""
+                        task.file_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
+                        task.file_size = final_path.stat().st_size
+                        task.progress = 100
+                        task.status = "completed"
+                        task.stage = "已从自定义链接补充入库"
+                        task.message = duration_note
+                        await session.commit()
+                        await register_downloaded_file(final_path, "custom_url", task.song_id)
+                    except Exception:
+                        final_path.unlink(missing_ok=True)
+                        raise
                     d = task_to_dict(task)
                     event_bus.publish("task_update", d)
                     return d
@@ -501,44 +574,47 @@ class DownloadManager:
             uid = uuid.uuid4().hex[:8]
             part_path = target_path.with_name(f".{target_path.stem}.{uid}.part")
 
-            async with reserve_target_path(target_path):
-                tmp_file: Optional[Path] = part_path
-                try:
-                    part_path.write_bytes(content)
-                    ok, vinfo = await asyncio.to_thread(verify_audio_file, part_path, 0, "", 0)
-                    if not ok:
-                        raise ValueError(f"上传的音频文件无效：{vinfo.get('reason')}")
+            tmp_file: Optional[Path] = part_path
+            try:
+                part_path.write_bytes(content)
+                ok, vinfo = await asyncio.to_thread(verify_audio_file, part_path, 0, "", 0)
+                if not ok:
+                    raise ValueError(f"上传的音频文件无效：{vinfo.get('reason')}")
 
-                    actual_duration_ms = int(vinfo.get("duration_ms") or 0)
-                    duration_note = ""
-                    if task.duration_ms > 0 and actual_duration_ms > 0:
-                        tolerance_ms = duration_tolerance_ms(task.duration_ms)
-                        if abs(actual_duration_ms - task.duration_ms) > tolerance_ms:
-                            if not confirm_duration:
-                                raise DurationMismatchError(task.duration_ms, actual_duration_ms, tolerance_ms)
-                            duration_note = (
-                                f"已确认时长差异（原曲 {task.duration_ms // 1000}s / 实际 {actual_duration_ms // 1000}s）"
-                            )
+                actual_duration_ms = int(vinfo.get("duration_ms") or 0)
+                duration_note = ""
+                if task.duration_ms > 0 and actual_duration_ms > 0:
+                    tolerance_ms = duration_tolerance_ms(task.duration_ms)
+                    if abs(actual_duration_ms - task.duration_ms) > tolerance_ms:
+                        if not confirm_duration:
+                            raise DurationMismatchError(task.duration_ms, actual_duration_ms, tolerance_ms)
+                        duration_note = (
+                            f"已确认时长差异（原曲 {task.duration_ms // 1000}s / 实际 {actual_duration_ms // 1000}s）"
+                        )
 
-                    real_fmt = str(vinfo.get("format") or ext).lower()
-                    if real_fmt and target_path.suffix.lstrip(".").lower() != real_fmt:
-                        target_path = target_path.with_suffix(f".{real_fmt}")
+                real_fmt = str(vinfo.get("format") or ext).lower()
+                desired_path = target_path.with_suffix(f".{real_fmt}") if real_fmt else target_path
 
-                    cover_bytes: Optional[bytes] = None
-                    if task.cover_url:
-                        try:
-                            async with await create_http_client(url_hint=task.cover_url, timeout=10.0) as client:
-                                cr = await client.get(task.cover_url)
-                                if cr.status_code == 200 and len(cr.content) > 1000:
-                                    cover_bytes = cr.content
-                        except Exception:
-                            pass
+                cover_bytes: Optional[bytes] = None
+                if task.cover_url:
+                    try:
+                        async with await create_http_client(url_hint=task.cover_url, timeout=10.0) as client:
+                            cr = await client.get(task.cover_url)
+                            if cr.status_code == 200 and len(cr.content) > 1000:
+                                cover_bytes = cr.content
+                    except Exception:
+                        pass
 
-                    lyric_text = ""
-                    if dl_lyric:
-                        lyric_text = await fetch_lrclib_lyric(task.title, task.artist, task.album, task.duration_ms, task.version_tag)
+                lyric_text = ""
+                if dl_lyric:
+                    lyric_text = await fetch_lrclib_lyric(
+                        task.title, task.artist, task.album, task.duration_ms, task.version_tag
+                    )
 
-                    tagged_tmp = target_path.with_name(f".{target_path.stem}.{uid}.tmp{target_path.suffix}")
+                # Lock the TRUE final path and never silently overwrite an existing file
+                async with reserve_target_path(desired_path):
+                    final_path = _non_colliding_path(desired_path)
+                    tagged_tmp = final_path.with_name(f".{final_path.stem}.{uid}.tmp{final_path.suffix}")
                     os.replace(part_path, tagged_tmp)
                     tmp_file = tagged_tmp
                     try:
@@ -554,31 +630,35 @@ class DownloadManager:
                     except Exception:
                         pass
 
-                    os.replace(tagged_tmp, target_path)
+                    os.replace(tagged_tmp, final_path)
                     tmp_file = None
-                    if dl_lyric and lyric_text:
-                        lrc_target = target_path.with_suffix(".lrc")
-                        if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
-                            lrc_target.write_text(lyric_text, encoding="utf-8")
+                    try:
+                        if dl_lyric and lyric_text:
+                            lrc_target = final_path.with_suffix(".lrc")
+                            if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
+                                lrc_target.write_text(lyric_text, encoding="utf-8")
 
-                    task.resolved_source = "upload"
-                    task.actual_format = real_fmt
-                    task.actual_bitrate = f"{vinfo.get('bitrate_kbps', 0)}k" if vinfo.get("bitrate_kbps") else ""
-                    task.file_path = target_path.relative_to(Path(settings.music_dir)).as_posix()
-                    task.file_size = target_path.stat().st_size
-                    task.progress = 100
-                    task.status = "completed"
-                    task.stage = "已手动上传入库"
-                    task.message = duration_note
-                    await session.commit()
-                    await register_downloaded_file(target_path, "upload", task.song_id)
+                        task.resolved_source = "upload"
+                        task.actual_format = real_fmt
+                        task.actual_bitrate = f"{vinfo.get('bitrate_kbps', 0)}k" if vinfo.get("bitrate_kbps") else ""
+                        task.file_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
+                        task.file_size = final_path.stat().st_size
+                        task.progress = 100
+                        task.status = "completed"
+                        task.stage = "已手动上传入库"
+                        task.message = duration_note
+                        await session.commit()
+                        await register_downloaded_file(final_path, "upload", task.song_id)
+                    except Exception:
+                        final_path.unlink(missing_ok=True)
+                        raise
                     d = task_to_dict(task)
                     event_bus.publish("task_update", d)
                     return d
-                except Exception:
-                    if tmp_file and tmp_file.exists():
-                        tmp_file.unlink(missing_ok=True)
-                    raise
+            except Exception:
+                if tmp_file and tmp_file.exists():
+                    tmp_file.unlink(missing_ok=True)
+                raise
 
     async def _scheduler_loop(self) -> None:
         while self._running:
@@ -623,10 +703,15 @@ class DownloadManager:
             try:
                 st = await primary.get_stream_url(task.song_id, task.quality)
                 if st and st.url and not st.is_trial:
-                    # Check quality downgrade if user explicitly requested FLAC
-                    if task.quality == "flac" and st.audio_format != "flac":
+                    st_fmt = (st.audio_format or "").lstrip(".").lower()
+                    st_kbps = _parse_bitrate_kbps(st.bitrate)
+                    # Check quality downgrade if user explicitly requested FLAC or 320k
+                    if task.quality == "flac" and st_fmt not in LOSSLESS_FORMATS:
                         if not task.allow_fallback:
                             return None, "原源无 FLAC 无损版本（已禁用自动换源）", None
+                    elif task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 256:
+                        if not task.allow_fallback:
+                            return None, f"原源仅提供 {st_fmt.upper()} {st.bitrate}（低于指定的 320K，且已禁用自动换源）", None
                     else:
                         return st, "", None
             except Exception:
@@ -664,19 +749,25 @@ class DownloadManager:
             requested_quality=task.quality,
         )
 
-        # Try auto-selected candidate and verify actual stream format matches requested quality (#08)
+        # Try auto-selected candidate and verify actual stream format/bitrate matches requested quality (#08)
         if decision.status == "auto_ready" and decision.selected:
             alt_track = decision.selected.track
             alt_provider = registry.get(alt_track.source)
             if alt_provider:
                 st = await alt_provider.get_stream_url(alt_track.song_id, decision.selected.chosen_quality)
                 if st and st.url and not st.is_trial:
-                    if task.quality == "flac" and st.audio_format.lower() not in LOSSLESS_FORMATS:
-                        # Stream lied about FLAC -> send to needs_review instead of silently downloading MP3 (#08)
+                    st_fmt = (st.audio_format or "").lstrip(".").lower()
+                    st_kbps = _parse_bitrate_kbps(st.bitrate)
+                    if task.quality == "flac" and st_fmt not in LOSSLESS_FORMATS:
                         cand_dict = decision.selected.to_dict()
-                        cand_dict["chosen_quality"] = st.audio_format.lower()
-                        cand_dict["diff_summary"] = f"实际直链仅 {st.audio_format.upper()} {st.bitrate}（非 FLAC），请确认降质"
+                        cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
+                        cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（非 FLAC），请确认降质"
                         return None, "跨源直链非 FLAC 无损，需确认降质", [cand_dict]
+                    if task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 256:
+                        cand_dict = decision.selected.to_dict()
+                        cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
+                        cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（低于 320K），请确认降质"
+                        return None, "跨源直链低于 320K，需确认降质", [cand_dict]
                     return st, f"已跨源匹配 {alt_provider.display_name}", None
 
         if decision.status == "needs_review" and decision.candidates:
@@ -752,97 +843,118 @@ class DownloadManager:
                 uid = uuid.uuid4().hex[:8]
                 part_path = target_path.with_name(f".{target_path.stem}.{uid}.part")
 
-                async with reserve_target_path(target_path):
-                    # Stream download to unique same-directory .part temp file (#01, #10)
-                    downloaded = 0
-                    total = 0
-                    last_emit = time.monotonic()
-                    last_bytes = 0
-                    is_ov = (stream.resolved_source or task.source) == "ytmusic"
+                # Stream download to unique same-directory .part temp file (#01, #10)
+                downloaded = 0
+                total = 0
+                last_emit = time.monotonic()
+                last_bytes = 0
+                is_ov = (stream.resolved_source or task.source) == "ytmusic"
 
-                    async with await create_http_client(
-                        overseas=is_ov,
-                        url_hint=stream.url,
-                        timeout=httpx.Timeout(20.0, read=60.0),
-                        headers=stream.headers,
-                    ) as client:
-                        async with client.stream("GET", stream.url) as resp:
-                            resp.raise_for_status()
-                            total = int(resp.headers.get("content-length") or 0)
-                            task.total_bytes = total
-                            with open(part_path, "wb") as f:
-                                async for chunk in resp.aiter_bytes(65536):
-                                    if task_id in self._paused_ids:
-                                        raise asyncio.CancelledError()
-                                    f.write(chunk)
-                                    downloaded += len(chunk)
-                                    now = time.monotonic()
-                                    if now - last_emit >= 0.35:
-                                        dt = max(0.05, now - last_emit)
-                                        speed = int((downloaded - last_bytes) / dt)
-                                        self._current_speeds[task_id] = speed
-                                        pct = min(99, int(downloaded * 100 / total)) if total > 0 else 50
-                                        task.progress = pct
-                                        task.downloaded_bytes = downloaded
-                                        task.speed_bps = speed
-                                        event_bus.publish("task_progress", task_to_dict(task))
-                                        last_emit = now
-                                        last_bytes = downloaded
+                async with await create_http_client(
+                    overseas=is_ov,
+                    url_hint=stream.url,
+                    timeout=httpx.Timeout(20.0, read=60.0),
+                    headers=stream.headers,
+                ) as client:
+                    async with client.stream("GET", stream.url) as resp:
+                        resp.raise_for_status()
+                        total = int(resp.headers.get("content-length") or 0)
+                        task.total_bytes = total
+                        with open(part_path, "wb") as f:
+                            async for chunk in resp.aiter_bytes(65536):
+                                if task_id in self._paused_ids:
+                                    raise asyncio.CancelledError()
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if now - last_emit >= 0.35:
+                                    dt = max(0.05, now - last_emit)
+                                    speed = int((downloaded - last_bytes) / dt)
+                                    self._current_speeds[task_id] = speed
+                                    pct = min(99, int(downloaded * 100 / total)) if total > 0 else 50
+                                    task.progress = pct
+                                    task.downloaded_bytes = downloaded
+                                    task.speed_bps = speed
+                                    event_bus.publish("task_progress", task_to_dict(task))
+                                    last_emit = now
+                                    last_bytes = downloaded
 
-                    self._current_speeds.pop(task_id, None)
-                    task.progress = 100
-                    task.downloaded_bytes = downloaded
-                    task.speed_bps = 0
-                    task.stage = "校验音频与写入标签"
-                    task.status = "tagging"
+                self._current_speeds.pop(task_id, None)
+                task.progress = 100
+                task.downloaded_bytes = downloaded
+                task.speed_bps = 0
+                task.stage = "校验音频与写入标签"
+                task.status = "tagging"
+                await session.commit()
+                event_bus.publish("task_update", task_to_dict(task))
+
+                # Strict mutagen audio verification (#02)
+                ok, verify_info = await asyncio.to_thread(
+                    verify_audio_file,
+                    part_path,
+                    task.duration_ms,
+                    stream.audio_format,
+                    total,
+                )
+                if not ok:
+                    part_path.unlink(missing_ok=True)
+                    task.status = "failed"
+                    task.stage = "文件校验失败"
+                    task.message = verify_info.get("reason", "音频校验未通过")
                     await session.commit()
                     event_bus.publish("task_update", task_to_dict(task))
+                    return
 
-                    # Strict mutagen audio verification (#02)
-                    ok, verify_info = await asyncio.to_thread(
-                        verify_audio_file,
-                        part_path,
-                        task.duration_ms,
-                        stream.audio_format,
-                        total,
-                    )
-                    if not ok:
-                        part_path.unlink(missing_ok=True)
-                        task.status = "failed"
-                        task.stage = "文件校验失败"
-                        task.message = verify_info.get("reason", "音频校验未通过")
-                        await session.commit()
-                        event_bus.publish("task_update", task_to_dict(task))
-                        return
+                # Update actual format & bitrate from real verified file (#05)
+                real_fmt = str(verify_info.get("format") or stream.audio_format).lower()
+                real_br = int(verify_info.get("bitrate_kbps") or 0)
+                task.actual_format = real_fmt
+                if real_br > 0:
+                    task.actual_bitrate = f"{real_br}k"
 
-                    # Update actual format & bitrate from real verified file (#05)
-                    real_fmt = str(verify_info.get("format") or stream.audio_format).lower()
-                    real_br = int(verify_info.get("bitrate_kbps") or 0)
-                    task.actual_format = real_fmt
-                    if real_br > 0:
-                        task.actual_bitrate = f"{real_br}k"
-                    if real_fmt and target_path.suffix.lstrip(".").lower() != real_fmt:
-                        target_path = target_path.with_suffix(f".{real_fmt}")
+                # Guard against silent quality downgrade after real-file verification
+                if task.quality == "flac" and real_fmt not in LOSSLESS_FORMATS:
+                    part_path.unlink(missing_ok=True)
+                    task.status = "needs_review"
+                    task.stage = "待核对音质"
+                    task.message = f"实测音频仅 {real_fmt.upper()} {real_br}K（非指定的 FLAC 无损），请核对或换源"
+                    await session.commit()
+                    event_bus.publish("task_update", task_to_dict(task))
+                    return
+                if task.quality == "320k" and real_fmt not in LOSSLESS_FORMATS and 0 < real_br < 256:
+                    part_path.unlink(missing_ok=True)
+                    task.status = "needs_review"
+                    task.stage = "待核对音质"
+                    task.message = f"实测音频仅 {real_fmt.upper()} {real_br}K（低于指定的 320K），请核对或换源"
+                    await session.commit()
+                    event_bus.publish("task_update", task_to_dict(task))
+                    return
 
-                    # Fetch cover bytes using unified proxy client (#10)
-                    cover_bytes: Optional[bytes] = None
-                    cover_mime = "image/jpeg"
-                    if task.cover_url:
-                        try:
-                            async with await create_http_client(url_hint=task.cover_url, timeout=10.0) as client:
-                                cr = await client.get(task.cover_url)
-                                if cr.status_code == 200 and len(cr.content) > 1000:
-                                    cover_bytes = cr.content
-                                    ct = cr.headers.get("content-type", "")
-                                    if "png" in ct:
-                                        cover_mime = "image/png"
-                        except Exception:
-                            pass
+                desired_path = target_path.with_suffix(f".{real_fmt}") if real_fmt else target_path
+
+                # Fetch cover bytes using unified proxy client (#10)
+                cover_bytes: Optional[bytes] = None
+                cover_mime = "image/jpeg"
+                if task.cover_url:
+                    try:
+                        async with await create_http_client(url_hint=task.cover_url, timeout=10.0) as client:
+                            cr = await client.get(task.cover_url)
+                            if cr.status_code == 200 and len(cr.content) > 1000:
+                                cover_bytes = cr.content
+                                ct = cr.headers.get("content-type", "")
+                                if "png" in ct:
+                                    cover_mime = "image/png"
+                    except Exception:
+                        pass
+
+                # Lock the TRUE final path AFTER format verification and never silently overwrite existing files
+                async with reserve_target_path(desired_path):
+                    final_path = _non_colliding_path(desired_path)
 
                     # Fetch lyrics (preserve existing manual .lrc if already present, #01)
                     lyric_text = ""
                     lyric_failed = False
-                    lrc_target = target_path.with_suffix(".lrc")
+                    lrc_target = final_path.with_suffix(".lrc")
                     if dl_lyric:
                         if lrc_target.exists() and lrc_target.stat().st_size > 0:
                             lyric_text = lrc_target.read_text(encoding="utf-8", errors="ignore")
@@ -863,7 +975,7 @@ class DownloadManager:
                                 lyric_failed = True
 
                     # Write tags onto unique temp file
-                    tagged_tmp = target_path.with_name(f".{target_path.stem}.{uid}.tmp{target_path.suffix}")
+                    tagged_tmp = final_path.with_name(f".{final_path.stem}.{uid}.tmp{final_path.suffix}")
                     os.replace(part_path, tagged_tmp)
                     part_path = tagged_tmp
 
@@ -882,31 +994,35 @@ class DownloadManager:
                         pass
 
                     # Atomic rename to final destination
-                    os.replace(tagged_tmp, target_path)
+                    os.replace(tagged_tmp, final_path)
                     part_path = None
 
-                    # Save sidecar .lrc only if not already present (protects manual lyrics, #01)
-                    if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 0):
-                        lrc_target.write_text(lyric_text, encoding="utf-8")
-                    if save_cover and cover_bytes:
-                        cover_file = target_path.parent / "cover.jpg"
-                        if not cover_file.exists():
-                            cover_file.write_bytes(cover_bytes)
+                    try:
+                        # Save sidecar .lrc only if not already present (protects manual lyrics, #01)
+                        if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 0):
+                            lrc_target.write_text(lyric_text, encoding="utf-8")
+                        if save_cover and cover_bytes:
+                            cover_file = final_path.parent / "cover.jpg"
+                            if not cover_file.exists():
+                                cover_file.write_bytes(cover_bytes)
 
-                    rel_path = target_path.relative_to(Path(settings.music_dir)).as_posix()
-                    task.file_path = rel_path
-                    task.file_size = target_path.stat().st_size
-                    task.status = "completed_no_lyric" if (dl_lyric and lyric_failed) else "completed"
-                    task.stage = "已入库 · 缺歌词" if lyric_failed else "已完成"
-                    if lyric_failed:
-                        task.message = (task.message + " · " if task.message else "") + "音频已入库，未获取到歌词，可单独重试补歌词"
-                    await session.commit()
+                        rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
+                        task.file_path = rel_path
+                        task.file_size = final_path.stat().st_size
+                        task.status = "completed_no_lyric" if (dl_lyric and lyric_failed) else "completed"
+                        task.stage = "已入库 · 缺歌词" if lyric_failed else "已完成"
+                        if lyric_failed:
+                            task.message = (task.message + " · " if task.message else "") + "音频已入库，未获取到歌词，可单独重试补歌词"
+                        await session.commit()
 
-                    lib_track = await register_downloaded_file(
-                        target_path,
-                        origin_source=task.resolved_source or task.source,
-                        origin_song_id=task.resolved_song_id or task.song_id,
-                    )
+                        lib_track = await register_downloaded_file(
+                            final_path,
+                            origin_source=task.resolved_source or task.source,
+                            origin_song_id=task.resolved_song_id or task.song_id,
+                        )
+                    except Exception:
+                        final_path.unlink(missing_ok=True)
+                        raise
                     d = task_to_dict(task)
                     if lib_track:
                         d["library_track_id"] = lib_track.id

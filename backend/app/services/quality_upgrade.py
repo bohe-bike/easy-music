@@ -283,27 +283,27 @@ async def _run_upgrade(
             desired_path = old_path.with_suffix(f".{new_ext}")
             same_path = desired_path.resolve() == old_path.resolve()
 
-            # Check path collision BEFORE writing (#01):
-            # - If a DIFFERENT file already occupies desired_path (e.g., sibling M4A already exists) -> skip!
-            if not same_path and desired_path.exists():
-                job.skipped_conflict += 1
-                job.details.append({"id": tr.id, "title": tr.title, "status": "skipped", "message": f"目标路径已存在同名文件 ({desired_path.name})，已跳过保护"})
-                job.processed += 1
-                continue
-
-            # - If same_path and delete_old_file=False -> NEVER overwrite original; write to sibling upgraded path!
-            if same_path and not delete_old_file:
-                new_path = _non_colliding_path(desired_path)
-            else:
-                new_path = desired_path
-
             # Unique temporary files per job item (#01)
             uid = uuid.uuid4().hex[:8]
             part_path = old_path.with_name(f".{old_path.stem}.{uid}.part")
             tagged_tmp = old_path.with_name(f".{old_path.stem}.{uid}.tmp.{new_ext}")
             backup_path: Optional[Path] = None
 
-            async with reserve_target_path(new_path):
+            # Acquire target lock BEFORE checking path collision to eliminate TOCTOU race
+            async with reserve_target_path(desired_path):
+                if not same_path and desired_path.exists():
+                    job.skipped_conflict += 1
+                    job.details.append(
+                        {"id": tr.id, "title": tr.title, "status": "skipped", "message": f"目标路径已存在同名文件 ({desired_path.name})，已跳过保护"}
+                    )
+                    job.processed += 1
+                    continue
+
+                if same_path and not delete_old_file:
+                    new_path = _non_colliding_path(desired_path)
+                else:
+                    new_path = desired_path
+
                 try:
                     # Unified HTTP client preserving stream.headers & overseas proxy (#10)
                     is_ov = (stream.resolved_source or chosen_track.source) == "ytmusic"
