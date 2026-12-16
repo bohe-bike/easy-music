@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import mimetypes
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from mutagen import File as MutagenFile
 from sqlalchemy import desc, select
@@ -17,9 +16,7 @@ from app.core.database import AsyncSessionLocal
 from app.models.db_models import LibraryTrack
 from app.models.schemas import LyricRepairRequest, QualityUpgradeRequest
 from app.services.library import (
-    commit_sqmusic_import,
     get_library_stats,
-    preview_sqmusic_import,
     scan_music_library,
 )
 from app.services.lyric_repair import get_repair_status, preview_lyric_repair, start_lyric_repair
@@ -263,24 +260,3 @@ async def upgrade_cancel():
 async def upgrade_status(job_id: Optional[str] = None):
     st = get_upgrade_status(job_id)
     return st or {"status": "idle"}
-
-
-# ---------------- SQMusic Migration (§6.1) ----------------
-@router.post("/migrate/preview", dependencies=[Depends(require_auth)])
-async def migrate_preview(file: UploadFile = File(...)):
-    raw = await file.read()
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except Exception:
-        raise HTTPException(status_code=400, detail="无法解析 JSON 文件")
-    return preview_sqmusic_import(payload)
-
-
-@router.post("/migrate/commit", dependencies=[Depends(require_auth)])
-async def migrate_commit(file: UploadFile = File(...)):
-    raw = await file.read()
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except Exception:
-        raise HTTPException(status_code=400, detail="无法解析 JSON 文件")
-    return await commit_sqmusic_import(payload)

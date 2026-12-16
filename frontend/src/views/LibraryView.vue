@@ -22,11 +22,6 @@
           <FileText class="w-3.5 h-3.5" />
           <span>一键歌词补全</span>
         </button>
-        <label class="btn-ghost px-3.5 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer">
-          <Upload class="w-3.5 h-3.5" />
-          <span>导入旧版 SQMusic</span>
-          <input type="file" accept=".json" class="hidden" @change="onSelectMigrateFile" />
-        </label>
       </div>
     </div>
 
@@ -46,18 +41,6 @@
       style="border-color: var(--amber); color: var(--amber)"
     >
       音乐目录为只读（{{ stats.directories.music.path }}），可浏览和播放已有曲目，但下载入库、歌词补全和洗版等写入操作将受限。
-    </div>
-
-    <!-- Migration Preview Banner -->
-    <div v-if="migratePreview" class="panel p-4 flex flex-wrap items-center justify-between gap-3" style="border-color: var(--accent)">
-      <div class="text-sm">
-        <span class="font-semibold">旧版 SQMusic 导入预览：</span>
-        历史下载记录 {{ migratePreview.download_records }} 条 · 歌单订阅 {{ migratePreview.monitors }} 个（导入后默认暂停，待确认启用）
-      </div>
-      <div class="flex items-center gap-2">
-        <button @click="migratePreview = null" class="btn-ghost px-3 py-1.5 text-xs">取消</button>
-        <button @click="commitMigrate" class="btn-primary px-3.5 py-1.5 text-xs">确认导入</button>
-      </div>
     </div>
 
     <!-- Filter Bar -->
@@ -356,7 +339,7 @@
 
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { FileText, FolderSync, Heart, Music2, Play, Sparkles, Upload, X } from "lucide-vue-next";
+import { FileText, FolderSync, Heart, Music2, Play, Sparkles, X } from "lucide-vue-next";
 import { api, formatDuration } from "../api/client";
 import { useAppStore } from "../stores/app";
 import { usePlayerStore, type PlayableTrack } from "../stores/player";
@@ -382,9 +365,6 @@ const upgradePreview = ref<any>(null);
 const upgradeStatus = ref<any>(null);
 const upgradeSelectedIds = ref<Set<number>>(new Set());
 let upgradeTimer: number | undefined;
-
-const migrateFile = ref<File | null>(null);
-const migratePreview = ref<any>(null);
 
 async function loadStats() {
   try {
@@ -556,33 +536,6 @@ function pollRepair(jobId: string) {
         .catch(() => {});
     }
   }, 1000);
-}
-
-async function onSelectMigrateFile(e: Event) {
-  const input = e.target as HTMLInputElement;
-  const f = input.files?.[0];
-  if (!f) return;
-  migrateFile.value = f;
-  const fd = new FormData();
-  fd.append("file", f);
-  try {
-    migratePreview.value = await api.post("/api/migrate/preview", fd);
-  } catch (err: any) {
-    app.notify(err?.message || "解析导出文件失败", "error");
-  }
-}
-
-async function commitMigrate() {
-  if (!migrateFile.value) return;
-  const fd = new FormData();
-  fd.append("file", migrateFile.value);
-  try {
-    const res = await api.post("/api/migrate/commit", fd);
-    migratePreview.value = null;
-    app.notify(`迁移完成：关联 ${res.linked_tracks} 首曲目，导入 ${res.imported_monitors} 个订阅`, "success");
-  } catch (err: any) {
-    app.notify(err?.message || "导入失败", "error");
-  }
 }
 
 onMounted(() => {

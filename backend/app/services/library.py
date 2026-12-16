@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +12,7 @@ from sqlalchemy import func, select
 from app.core.config import check_directories, settings
 from app.core.database import AsyncSessionLocal
 from app.core.events import event_bus
-from app.models.db_models import DownloadTask, LibraryTrack, PlaylistMonitor
+from app.models.db_models import LibraryTrack
 from app.services.matcher import build_norm_key, extract_version_tag
 
 AUDIO_EXTENSIONS = {".flac", ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".ape", ".alac"}
@@ -326,80 +325,3 @@ async def get_library_stats() -> dict[str, Any]:
         },
         "directories": dirs,
     }
-
-
-def preview_sqmusic_import(payload: Any) -> dict[str, Any]:
-    """Preview SQMusic 2.x/3.x exported JSON before transactional import (§6.1)."""
-    downloads: list[dict] = []
-    monitors: list[dict] = []
-    sync_items: list[dict] = []
-
-    if isinstance(payload, list):
-        sync_items = payload
-    elif isinstance(payload, dict):
-        downloads = payload.get("download_info") or payload.get("downloads") or []
-        monitors = payload.get("sq_monitor") or payload.get("monitors") or []
-        sync_items = payload.get("sq_sync") or payload.get("sync") or []
-
-    return {
-        "download_records": len(downloads),
-        "monitors": len(monitors),
-        "sync_clues": len(sync_items),
-        "sample_monitors": [
-            {
-                "name": m.get("name") or m.get("title") or m.get("url", ""),
-                "url": m.get("url") or m.get("targetUrl") or "",
-                "source": m.get("plugName") or m.get("source") or "auto",
-            }
-            for m in monitors[:10]
-        ],
-    }
-
-
-async def commit_sqmusic_import(payload: Any) -> dict[str, Any]:
-    """Idempotent import of SQMusic 2.x/3.x exported data. Unverified monitors stay paused."""
-    downloads = payload.get("download_info") or payload.get("downloads") or [] if isinstance(payload, dict) else []
-    monitors = payload.get("sq_monitor") or payload.get("monitors") or [] if isinstance(payload, dict) else []
-
-    imported_monitors = 0
-    linked_tracks = 0
-    async with AsyncSessionLocal() as session:
-        # 1. Link origin_source & origin_song_id onto existing LibraryTracks by norm_key
-        if downloads:
-            lib_rows = (await session.execute(select(LibraryTrack))).scalars().all()
-            lib_by_key = {r.norm_key: r for r in lib_rows if r.norm_key}
-            for d in downloads:
-                title = str(d.get("downloadMusicname") or d.get("title") or "").strip()
-                artist = str(d.get("downloadArtistname") or d.get("artist") or "").strip()
-                src = str(d.get("downloadPlugName") or d.get("source") or "").strip()
-                sid = str(d.get("downloadMusicId") or d.get("song_id") or "").strip()
-                if not title or not src or not sid:
-                    continue
-                nk = build_norm_key(title, artist)
-                tr = lib_by_key.get(nk)
-                if tr and not tr.origin_song_id:
-                    tr.origin_source = src
-                    tr.origin_song_id = sid
-                    linked_tracks += 1
-
-        # 2. Import monitors idempotently (paused by default until user verifies)
-        existing_urls = set((await session.execute(select(PlaylistMonitor.url))).scalars().all())
-        for m in monitors:
-            url = str(m.get("url") or m.get("targetUrl") or "").strip()
-            if not url or url in existing_urls:
-                continue
-            existing_urls.add(url)
-            session.add(
-                PlaylistMonitor(
-                    name=str(m.get("name") or m.get("title") or "导入的歌单订阅"),
-                    url=url,
-                    source=str(m.get("plugName") or m.get("source") or "auto"),
-                    enabled=False,
-                    last_message="从旧版 SQMusic 导入，请确认后启用",
-                )
-            )
-            imported_monitors += 1
-
-        await session.commit()
-
-    return {"linked_tracks": linked_tracks, "imported_monitors": imported_monitors}
