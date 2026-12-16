@@ -385,16 +385,35 @@ class DownloadManager:
             embed_lyric = (await get_setting_value(session, "download.embed_lyric", "true")) == "true"
             prev_status, prev_stage, prev_message = task.status, task.stage, task.message
             task.status = "downloading"
-            task.stage = "正在从自定义链接提取音频..."
+            task.stage = "正在解析链接音频流..."
+            task.progress = 0
+            task.downloaded_bytes = 0
+            task.total_bytes = 0
+            task.speed_bps = 0
             task.message = ""
             await session.commit()
             event_bus.publish("task_update", task_to_dict(task))
 
-        from app.core.network import get_overseas_proxy, is_overseas_url
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+        from app.core.network import get_overseas_proxy_info, is_overseas_url
+
+        # Strip YouTube playlist/radio mix params (&list=RD...) so yt-dlp extracts only the single video
+        clean_url = media_url.strip()
+        try:
+            sp = urlsplit(clean_url)
+            if "youtube.com" in sp.netloc.lower() and sp.path.rstrip("/") == "/watch":
+                qparams = dict(parse_qsl(sp.query, keep_blank_values=True))
+                if "v" in qparams:
+                    clean_url = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode({"v": qparams["v"]}), ""))
+        except Exception:
+            pass
 
         part_path: Optional[Path] = None
         try:
-            proxy = await get_overseas_proxy() if is_overseas_url(media_url) else ""
+            ov = is_overseas_url(clean_url)
+            pinfo = await get_overseas_proxy_info() if ov else {"mode": "inherit", "effective_url": ""}
+            proxy = pinfo["effective_url"]
+            direct = ov and pinfo["mode"] == "direct"
 
             def _extract():
                 import yt_dlp
@@ -403,15 +422,28 @@ class DownloadManager:
                     "quiet": True,
                     "no_warnings": True,
                     "skip_download": True,
+                    "noplaylist": True,
+                    "playlist_items": "1",
                     "format": "bestaudio[ext=m4a][vcodec=none]/bestaudio[ext=mp3][vcodec=none]/bestaudio[vcodec=none]/bestaudio",
                     "socket_timeout": 15,
+                    "extractor_retries": 1,
                 }
-                if proxy:
+                if direct:
+                    opts["proxy"] = ""
+                elif proxy:
                     opts["proxy"] = proxy
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    return ydl.extract_info(media_url, download=False)
+                    return ydl.extract_info(clean_url, download=False)
 
-            info = await asyncio.to_thread(_extract)
+            try:
+                info = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=45.0)
+            except asyncio.TimeoutError:
+                raise ValueError("解析链接超时（45秒），请检查海外代理配置或链接是否可访问")
+
+            if isinstance(info, dict) and not info.get("url") and info.get("entries"):
+                entries = [e for e in info["entries"] if isinstance(e, dict)]
+                info = entries[0] if entries else None
+
             if not info or not info.get("url"):
                 raise ValueError("未能从该链接提取到有效音频流，请检查链接是否公开有效")
 
@@ -424,6 +456,10 @@ class DownloadManager:
                 task = await session.get(DownloadTask, task_id)
                 if not task:
                     raise KeyError("任务不存在")
+                task.stage = "正在下载音频..."
+                await session.commit()
+                event_bus.publish("task_update", task_to_dict(task))
+
                 target_path = build_target_path(
                     settings.music_dir,
                     title=task.title,
@@ -437,17 +473,43 @@ class DownloadManager:
                 uid = uuid.uuid4().hex[:8]
                 part_path = target_path.with_name(f".{target_path.stem}.{uid}.part")
 
+                downloaded = 0
+                total = 0
+                last_emit = time.monotonic()
+                last_bytes = 0
+
                 async with await create_http_client(
-                    overseas=is_overseas_url(media_url),
+                    overseas=ov,
                     url_hint=str(info["url"]),
                     timeout=httpx.Timeout(20.0, read=120.0),
                     headers=headers,
                 ) as client:
                     async with client.stream("GET", str(info["url"])) as resp:
                         resp.raise_for_status()
+                        total = int(resp.headers.get("content-length") or 0)
+                        task.total_bytes = total
                         with open(part_path, "wb") as f:
                             async for chunk in resp.aiter_bytes(65536):
                                 f.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if now - last_emit >= 0.35:
+                                    dt = max(0.05, now - last_emit)
+                                    speed = int((downloaded - last_bytes) / dt)
+                                    pct = min(99, int(downloaded * 100 / total)) if total > 0 else 50
+                                    task.progress = pct
+                                    task.downloaded_bytes = downloaded
+                                    task.speed_bps = speed
+                                    event_bus.publish("task_progress", task_to_dict(task))
+                                    last_emit = now
+                                    last_bytes = downloaded
+
+                task.progress = 100
+                task.downloaded_bytes = downloaded
+                task.speed_bps = 0
+                task.stage = "校验音频与写入标签..."
+                await session.commit()
+                event_bus.publish("task_update", task_to_dict(task))
 
                 # Verify readable & intact audio first, then compare with original duration (#P1-01).
                 ok, vinfo = await asyncio.to_thread(verify_audio_file, part_path, 0, "", 0)

@@ -229,9 +229,49 @@
           placeholder="https://www.bilibili.com/video/BV... 或 YouTube / SoundCloud 链接"
           class="w-full px-3.5 py-2.5 rounded-xl text-sm outline-none"
           style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          :disabled="fulfillModal.loading"
         />
+        <!-- Live extraction & download progress -->
+        <div
+          v-if="fulfillModal.loading"
+          class="p-3 rounded-xl space-y-2"
+          style="background: var(--bg-app); border: 1px solid var(--border-subtle)"
+        >
+          <div class="flex items-center justify-between text-xs gap-2">
+            <span class="font-medium truncate" style="color: var(--accent)">
+              {{ liveFulfillTask?.stage || "正在解析链接音频流..." }}
+            </span>
+            <span class="tabular-nums shrink-0" style="color: var(--text-secondary)">
+              <template v-if="liveFulfillTask?.progress > 0">
+                {{ liveFulfillTask.progress }}%
+                <template v-if="liveFulfillTask.speed_bps"> · {{ formatBytes(liveFulfillTask.speed_bps) }}/s</template>
+              </template>
+              <template v-else>解析中...</template>
+            </span>
+          </div>
+          <div class="h-1.5 w-full rounded-full overflow-hidden" style="background: var(--bg-elevated)">
+            <div
+              v-if="liveFulfillTask?.progress > 0"
+              class="h-full rounded-full transition-all duration-300"
+              :style="{ width: `${liveFulfillTask.progress}%`, background: 'var(--accent)' }"
+            />
+            <div
+              v-else
+              class="h-full w-1/3 rounded-full animate-pulse"
+              style="background: var(--accent)"
+            />
+          </div>
+          <div class="flex items-center justify-between text-[11px]" style="color: var(--text-muted)">
+            <span>解析 YouTube / B站 音频流通常需 3–15 秒</span>
+            <span v-if="liveFulfillTask?.total_bytes" class="tabular-nums">
+              {{ formatBytes(liveFulfillTask.downloaded_bytes || 0) }} / {{ formatBytes(liveFulfillTask.total_bytes) }}
+            </span>
+          </div>
+        </div>
         <div class="flex justify-end gap-2">
-          <button @click="fulfillModal.open = false" class="btn-ghost px-4 py-2 text-xs">取消</button>
+          <button @click="fulfillModal.open = false" class="btn-ghost px-4 py-2 text-xs">
+            {{ fulfillModal.loading ? "后台继续" : "取消" }}
+          </button>
           <button
             @click="submitFulfillUrl()"
             class="btn-primary px-4 py-2 text-xs"
@@ -336,6 +376,9 @@ const durationConfirm = ref<{
 
 const noLyricCount = computed(() => downloads.items.filter((t) => t.status === "completed_no_lyric").length);
 const failedCount = computed(() => downloads.items.filter((t) => t.status === "failed").length);
+const liveFulfillTask = computed(
+  () => downloads.items.find((t) => t.id === fulfillModal.value.task?.id) || fulfillModal.value.task
+);
 
 const statusTabs = [
   { id: "all", label: "全部" },
