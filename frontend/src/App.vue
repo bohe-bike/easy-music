@@ -111,7 +111,7 @@
           <span class="font-bold text-sm">Easy Music</span>
         </div>
 
-        <form @submit.prevent="onGlobalSearch" class="relative flex-1 max-w-xl">
+        <form @submit.prevent="onGlobalSearch" class="relative flex-1 min-w-0 max-w-xl">
           <Search class="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2" style="color: var(--text-muted)" />
           <input
             ref="globalSearchInput"
@@ -175,12 +175,19 @@
     <!-- Persistent Bottom Mini-Player -->
     <MiniPlayer />
 
-    <!-- Toast Notifications (with Undo support) -->
-    <div class="fixed top-20 right-4 z-50 space-y-2 max-w-sm w-full pointer-events-none">
+    <!-- Toast Notifications (Mobile-clamped top-layer popover="manual" with fallback & Undo support) -->
+    <div
+      ref="toastHost"
+      popover="manual"
+      role="region"
+      aria-label="通知"
+      class="em-toast-host"
+      :class="{ 'em-toast-host--open': app.toasts.length > 0 }"
+    >
       <div
         v-for="t in app.toasts"
         :key="t.id"
-        class="pointer-events-auto panel px-4 py-3 flex items-center justify-between gap-3 shadow-xl text-sm"
+        class="em-toast-item pointer-events-auto panel px-3.5 py-2.5 sm:px-4 sm:py-3 flex items-start justify-between gap-2.5 shadow-xl text-sm"
         :style="{
           borderColor:
             t.type === 'error'
@@ -191,26 +198,45 @@
               ? 'var(--accent)'
               : 'var(--border-strong)',
         }"
+        @mouseenter="app.pauseToast(t.id)"
+        @mouseleave="app.resumeToast(t.id)"
+        @focusin="app.pauseToast(t.id)"
+        @focusout="app.resumeToast(t.id)"
       >
-        <span>{{ t.message }}</span>
-        <button
-          v-if="t.actionLabel && t.onAction"
-          @click="
-            t.onAction();
-            app.dismissToast(t.id);
-          "
-          class="text-xs font-semibold shrink-0 px-2 py-1 rounded-md"
-          style="background: var(--accent-soft); color: var(--accent)"
-        >
-          {{ t.actionLabel }}
-        </button>
+        <span class="min-w-0 flex-1 break-words leading-snug">{{ t.message }}</span>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            v-if="t.actionLabel && t.onAction"
+            type="button"
+            @click="
+              t.onAction();
+              app.dismissToast(t.id);
+            "
+            class="text-xs font-semibold px-2 py-1 rounded-md"
+            style="background: var(--accent-soft); color: var(--accent)"
+          >
+            {{ t.actionLabel }}
+          </button>
+          <button
+            type="button"
+            @click="onDismissToast(t.id)"
+            class="p-1 rounded-md hover:bg-white/10"
+            style="color: var(--text-muted)"
+            aria-label="关闭通知"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
     </div>
+
+    <!-- Screen reader fallback live region when document.ariaNotify() is unavailable -->
+    <div class="sr-only" aria-live="polite" aria-atomic="true">{{ app.liveAnnouncement }}</div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import {
   ArrowDown,
@@ -221,6 +247,7 @@ import {
   ListPlus,
   Search,
   Settings,
+  X,
 } from "lucide-vue-next";
 import { api, formatBytes } from "./api/client";
 import { useAppStore } from "./stores/app";
@@ -234,9 +261,46 @@ const downloads = useDownloadsStore();
 
 const globalQuery = ref("");
 const globalSearchInput = ref<HTMLInputElement | null>(null);
+const toastHost = ref<HTMLElement | null>(null);
 const loginPassword = ref("");
 const loginError = ref("");
 const loggingIn = ref(false);
+
+const supportsNativePopover =
+  typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+
+function syncToastPopover(count: number) {
+  const el = toastHost.value as (HTMLElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+  if (!el || !supportsNativePopover) return;
+  try {
+    if (count > 0) {
+      if (!el.matches(":popover-open")) el.showPopover?.();
+    } else if (el.matches(":popover-open")) {
+      el.hidePopover?.();
+    }
+  } catch {
+    // Ignore transient DOM state errors
+  }
+}
+
+watch(
+  () => app.toasts.length,
+  (count) => {
+    nextTick(() => syncToastPopover(count));
+  }
+);
+
+function onDismissToast(id: number) {
+  const host = toastHost.value;
+  const wasFocusedInside = Boolean(host && document.activeElement && host.contains(document.activeElement));
+  app.dismissToast(id);
+  if (wasFocusedInside) {
+    nextTick(() => {
+      const nextClose = host?.querySelector<HTMLButtonElement>('button[aria-label="关闭通知"]');
+      nextClose?.focus();
+    });
+  }
+}
 
 const navItems = [
   { to: "/", label: "每日推荐", shortLabel: "推荐", icon: CalendarHeart },

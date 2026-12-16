@@ -8,6 +8,7 @@ export interface ToastItem {
   type: "info" | "success" | "warning" | "error";
   actionLabel?: string;
   onAction?: () => void;
+  durationMs: number;
 }
 
 export const useAppStore = defineStore("app", () => {
@@ -18,7 +19,9 @@ export const useAppStore = defineStore("app", () => {
   const theme = ref<"dark" | "light">((localStorage.getItem("easy_music_theme") as "dark" | "light") || "dark");
   const sources = ref<SourceSummary[]>([]);
   const toasts = ref<ToastItem[]>([]);
+  const liveAnnouncement = ref("");
   let toastSeq = 0;
+  const toastTimers = new Map<number, number>();
 
   function applyTheme(t: "dark" | "light") {
     theme.value = t;
@@ -27,19 +30,60 @@ export const useAppStore = defineStore("app", () => {
   }
   applyTheme(theme.value);
 
+  function scheduleToastDismiss(id: number, delayMs: number) {
+    const existing = toastTimers.get(id);
+    if (existing !== undefined) window.clearTimeout(existing);
+    const handle = window.setTimeout(() => {
+      dismissToast(id);
+    }, delayMs);
+    toastTimers.set(id, handle);
+  }
+
+  function announceToast(message: string, hasAction: boolean) {
+    const text = hasAction ? `${message}，包含可用操作` : message;
+    const doc = document as Document & { ariaNotify?: (msg: string, opts?: { priority?: string }) => void };
+    if (typeof doc.ariaNotify === "function") {
+      try {
+        doc.ariaNotify(text, { priority: "normal" });
+        return;
+      } catch {
+        // Fallback to live region below
+      }
+    }
+    liveAnnouncement.value = "";
+    window.requestAnimationFrame(() => {
+      liveAnnouncement.value = text;
+    });
+  }
+
   function notify(
     message: string,
     type: ToastItem["type"] = "info",
     action?: { label: string; handler: () => void }
   ) {
     const id = ++toastSeq;
-    toasts.value.push({ id, message, type, actionLabel: action?.label, onAction: action?.handler });
-    setTimeout(() => {
-      toasts.value = toasts.value.filter((x) => x.id !== id);
-    }, action ? 6000 : 3500);
+    const durationMs = action ? 6000 : 3500;
+    toasts.value.push({ id, message, type, actionLabel: action?.label, onAction: action?.handler, durationMs });
+    scheduleToastDismiss(id, durationMs);
+    announceToast(message, Boolean(action));
+  }
+
+  function pauseToast(id: number) {
+    const existing = toastTimers.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimers.delete(id);
+    }
+  }
+
+  function resumeToast(id: number) {
+    const item = toasts.value.find((x) => x.id === id);
+    if (!item) return;
+    scheduleToastDismiss(id, Math.min(item.durationMs, 2500));
   }
 
   function dismissToast(id: number) {
+    pauseToast(id);
     toasts.value = toasts.value.filter((x) => x.id !== id);
   }
 
@@ -73,8 +117,11 @@ export const useAppStore = defineStore("app", () => {
     theme,
     sources,
     toasts,
+    liveAnnouncement,
     applyTheme,
     notify,
+    pauseToast,
+    resumeToast,
     dismissToast,
     checkAuth,
     fetchSources,

@@ -49,17 +49,17 @@
         style="background: linear-gradient(125deg, var(--bg-panel) 0%, rgba(91, 225, 181, 0.08) 65%, rgba(99, 102, 241, 0.08) 100%)"
       >
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-6 relative z-10">
-          <div class="flex items-center gap-5">
+          <div class="flex items-start sm:items-center gap-3.5 sm:gap-5 min-w-0">
             <!-- Calendar Tile -->
             <div
-              class="w-20 h-20 md:w-24 md:h-24 rounded-2xl shrink-0 flex flex-col items-center justify-center border shadow-lg"
+              class="w-16 h-16 sm:w-20 sm:h-20 md:w-24 md:h-24 rounded-2xl shrink-0 flex flex-col items-center justify-center border shadow-lg"
               style="background: var(--bg-elevated); border-color: var(--border-strong)"
             >
               <span class="text-xs font-medium" style="color: var(--accent)">{{ monthLabel }}</span>
-              <span class="text-3xl md:text-4xl font-bold leading-none mt-1 tabular-nums">{{ dayLabel }}</span>
+              <span class="text-2xl sm:text-3xl md:text-4xl font-bold leading-none mt-1 tabular-nums">{{ dayLabel }}</span>
             </div>
 
-            <div class="space-y-1.5">
+            <div class="space-y-1.5 min-w-0 flex-1">
               <h1 class="text-2xl md:text-3xl font-bold tracking-tight">每日歌曲推荐</h1>
               <p class="text-xs md:text-sm" style="color: var(--text-secondary)">
                 基于你的本地曲库 {{ data.library_tracks }} 首歌曲 · {{ data.library_artists }} 位歌手智能生成
