@@ -211,7 +211,10 @@ async def get_local_lyric(track_id: int):
 # ---------------- Lyric Repair (§5.2) ----------------
 @router.post("/lyric-repair/preview", dependencies=[Depends(require_auth)])
 async def lyric_repair_preview(payload: LyricRepairRequest):
-    return await preview_lyric_repair(overwrite_existing=payload.overwrite_existing)
+    return await preview_lyric_repair(
+        overwrite_existing=payload.overwrite_existing,
+        track_ids=payload.track_ids,
+    )
 
 
 @router.post("/lyric-repair/start", dependencies=[Depends(require_auth)])

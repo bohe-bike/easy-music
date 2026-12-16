@@ -34,6 +34,14 @@ class ScanState:
 scan_state = ScanState()
 
 
+def _has_nonempty_lyric(lrc_file: Path) -> bool:
+    """Any non-empty .lrc (including short manual lyrics) counts as present (#P0-02)."""
+    try:
+        return lrc_file.exists() and lrc_file.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _read_track_metadata(file_path: Path, rel_path: str) -> dict[str, Any]:
     """Read metadata via mutagen; fallback to Artist/Album/Song folder layout (supports old '1- 歌曲.flac')."""
     stat = file_path.stat()
@@ -94,7 +102,7 @@ def _read_track_metadata(file_path: Path, rel_path: str) -> dict[str, Any]:
         scan_status = "unreadable"
 
     lrc_file = file_path.with_suffix(".lrc")
-    has_lyric = lrc_file.exists() and lrc_file.stat().st_size > 10
+    has_lyric = _has_nonempty_lyric(lrc_file)
     lrc_rel = lrc_file.relative_to(Path(settings.music_dir)).as_posix() if has_lyric else ""
 
     version_tag = extract_version_tag(title)
@@ -180,7 +188,7 @@ async def scan_music_library() -> dict[str, Any]:
                 if existing and existing.file_size == st.st_size and abs(existing.mtime - st.st_mtime) < 0.5:
                     # Also refresh lrc presence quickly
                     lrc_file = full_path.with_suffix(".lrc")
-                    has_lrc = lrc_file.exists() and lrc_file.stat().st_size > 10
+                    has_lrc = _has_nonempty_lyric(lrc_file)
                     if existing.has_lyric != has_lrc:
                         existing.has_lyric = has_lrc
                         existing.lyric_path = lrc_file.relative_to(music_root).as_posix() if has_lrc else ""

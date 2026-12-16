@@ -319,7 +319,7 @@
           <button @click="repairModal = false" class="p-1.5 rounded-lg btn-ghost"><X class="w-4 h-4" /></button>
         </div>
         <p class="text-xs" style="color: var(--text-secondary)">
-          仅写入同名 `.lrc` 文件，不修改原音频文件。默认跳过已有非空歌词，跨源补全严格核对歌名、歌手与专辑，存在歧义时自动跳过。
+          仅写入同名 `.lrc` 文件，不修改原音频文件。默认保护所有非空歌词（含短歌词），仅补全缺失或空文件；跨源补全严格核对歌名、歌手与专辑，存在歧义时自动跳过。
         </p>
 
         <div v-if="repairStatus && repairStatus.status !== 'idle'" class="p-4 rounded-xl space-y-2 text-sm" style="background: var(--bg-app)">
@@ -548,6 +548,12 @@ function pollRepair(jobId: string) {
       clearInterval(repairTimer);
       loadStats();
       loadTracks();
+      api
+        .post("/api/lyric-repair/preview", { overwrite_existing: false, cross_source_search: true })
+        .then((res) => {
+          repairPreview.value = res;
+        })
+        .catch(() => {});
     }
   }, 1000);
 }

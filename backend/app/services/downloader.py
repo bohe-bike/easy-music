@@ -399,7 +399,7 @@ class DownloadManager:
                 os.replace(tagged_tmp, target_path)
                 if dl_lyric and lyric_text:
                     lrc_target = target_path.with_suffix(".lrc")
-                    if not lrc_target.exists():
+                    if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
                         lrc_target.write_text(lyric_text, encoding="utf-8")
 
                 task.resolved_source = "custom_url"
@@ -484,7 +484,7 @@ class DownloadManager:
                 os.replace(tagged_tmp, target_path)
                 if dl_lyric and lyric_text:
                     lrc_target = target_path.with_suffix(".lrc")
-                    if not lrc_target.exists():
+                    if not (lrc_target.exists() and lrc_target.stat().st_size > 0):
                         lrc_target.write_text(lyric_text, encoding="utf-8")
 
                 task.resolved_source = "upload"
@@ -766,7 +766,7 @@ class DownloadManager:
                     lyric_failed = False
                     lrc_target = target_path.with_suffix(".lrc")
                     if dl_lyric:
-                        if lrc_target.exists() and lrc_target.stat().st_size > 10:
+                        if lrc_target.exists() and lrc_target.stat().st_size > 0:
                             lyric_text = lrc_target.read_text(encoding="utf-8", errors="ignore")
                         else:
                             task.stage = "获取歌词"
@@ -808,7 +808,7 @@ class DownloadManager:
                     part_path = None
 
                     # Save sidecar .lrc only if not already present (protects manual lyrics, #01)
-                    if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 10):
+                    if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 0):
                         lrc_target.write_text(lyric_text, encoding="utf-8")
                     if save_cover and cover_bytes:
                         cover_file = target_path.parent / "cover.jpg"
