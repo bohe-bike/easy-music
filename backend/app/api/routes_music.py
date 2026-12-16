@@ -355,7 +355,7 @@ async def create_monitor(payload: MonitorCreateRequest):
     batch_quality: Optional[str] = None
     batch_allow_fb: Optional[bool] = None
 
-    # 1. If preview batch matches URL, reuse ALL original track IDs ONLY if the batch snapshot is complete (#01, #03)
+    # 1. If preview batch matches URL, reuse ALL original track IDs ONLY if the batch snapshot is complete & has all IDs (#01, #03)
     batch_incomplete = False
     if payload.batch_id:
         async with AsyncSessionLocal() as session:
@@ -368,8 +368,14 @@ async def create_monitor(payload: MonitorCreateRequest):
                 name = name or batch.name
                 batch_quality = batch.quality
                 batch_allow_fb = bool(batch.allow_fallback)
+                missing_item_ids = sum(1 for it in b_items if not (it.orig_song_id or "").strip())
                 known_ids = list(dict.fromkeys(f"{it.orig_source}:{it.orig_song_id}" for it in b_items if it.orig_song_id))
-                if not batch.is_complete:
+                is_legacy_batch = (not batch.is_complete) and ("历史批次" in (batch.incomplete_reason or ""))
+                if is_legacy_batch:
+                    # Legacy batch lacks completeness proof -> re-parse live in step 2 (#01)
+                    baseline_ok = False
+                    known_ids = []
+                elif not batch.is_complete:
                     batch_incomplete = True
                     baseline_ok = False
                     known_ids = []
@@ -377,6 +383,11 @@ async def create_monitor(payload: MonitorCreateRequest):
                         batch.incomplete_reason
                         or f"已获取 {len(b_items)}/{batch.expected_total or '?'} 首，清单不完整，订阅已暂停等待完整同步"
                     )
+                elif missing_item_ids > 0:
+                    batch_incomplete = True
+                    baseline_ok = False
+                    known_ids = []
+                    init_err = f"预览批次中有 {missing_item_ids} 首曲目缺少可识别 ID，暂未建立基准"
                 elif known_ids:
                     baseline_ok = True
                 else:
@@ -388,12 +399,18 @@ async def create_monitor(payload: MonitorCreateRequest):
             parsed = await parse_any_url(url_clean)
             source = parsed.source
             name = name or parsed.name
+            missing_ids = sum(1 for t in parsed.tracks if not (t.song_id or "").strip())
             known_ids = list(dict.fromkeys(f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id))
-            if known_ids and parsed.is_complete:
+            if missing_ids > 0:
+                baseline_ok = False
+                known_ids = []
+                init_err = f"歌单中有 {missing_ids} 首曲目缺少可识别 ID，暂未建立基准"
+            elif known_ids and parsed.is_complete:
                 baseline_ok = True
                 init_err = ""
             elif known_ids and not parsed.is_complete:
                 baseline_ok = False
+                known_ids = []
                 init_err = parsed.incomplete_reason or "歌单清单可能未完整拉取，暂未建立基准"
             else:
                 baseline_ok = False

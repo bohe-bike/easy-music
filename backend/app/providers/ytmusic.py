@@ -255,7 +255,7 @@ class YouTubeMusicProvider(MusicProvider):
     async def get_artist_songs(self, artist_id: str, page: int = 1, page_size: int = 50) -> list[TrackItem]:
         pinfo = await get_overseas_proxy_info()
         proxy, direct = pinfo["effective_url"], pinfo["mode"] == "direct"
-        want = max(100, page * page_size)
+        want_unique = page * page_size + 1
 
         def _do():
             ytm = self._build_ytmusic(proxy, direct=direct)
@@ -263,12 +263,21 @@ class YouTubeMusicProvider(MusicProvider):
             songs_section = data.get("songs") or {}
             browse_id = str(songs_section.get("browseId") or "").strip()
             if browse_id:
-                try:
-                    pl = ytm.get_playlist(browse_id, limit=want)
-                    if pl and pl.get("tracks"):
-                        return pl.get("tracks") or []
-                except Exception:
-                    pass
+                fetch_limit = max(120, want_unique + 25)
+                last_tracks: list[Any] = []
+                for _ in range(3):
+                    try:
+                        pl = ytm.get_playlist(browse_id, limit=fetch_limit)
+                        raw_tracks = (pl or {}).get("tracks") or []
+                    except Exception:
+                        break
+                    last_tracks = raw_tracks
+                    uniq_cnt = len({str(r.get("videoId") or "").strip() for r in raw_tracks if r.get("videoId")})
+                    if uniq_cnt >= want_unique or len(raw_tracks) < fetch_limit:
+                        break
+                    fetch_limit = max(fetch_limit * 2, want_unique + 60)
+                if last_tracks:
+                    return last_tracks
             return songs_section.get("results") or []
 
         results = await asyncio.to_thread(_do)
@@ -458,12 +467,12 @@ class YouTubeMusicProvider(MusicProvider):
                             (len(sample_bytes) >= 8 and sample_bytes[4:8] == b"ftyp")
                             or sample_bytes.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"fLaC", b"OggS", b"RIFF", b"\x1a\x45\xdf\xa3"))
                         )
-                        is_explicit_audio_ct = ct.startswith("audio/") or "mp4" in ct or "mpeg" in ct
+                        # Require real audio container header (never trust Content-Type alone on text errors, #09)
                         ok_audio = (
                             status_code in (200, 206)
                             and len(sample_bytes) >= 16
                             and not is_html
-                            and (is_explicit_audio_ct or has_audio_magic)
+                            and has_audio_magic
                         )
                         if ok_audio:
                             results.append(CapabilityCheck("stream", True, "ok", ms, f"试听流可读 ({st.audio_format.upper()} {st.bitrate})"))
@@ -495,18 +504,18 @@ class YouTubeMusicProvider(MusicProvider):
         except Exception as exc:
             results.append(CapabilityCheck("lyric", False, "failed", int((time.perf_counter() - t0) * 1000), str(exc)))
 
-        # Real playlist/album probe when sample_album_id is available; otherwise honestly report pending
+        # Honestly distinguish album probe vs playlist probe (#09): album probe does not claim playlist ok
         if sample_album_id:
             t0 = time.perf_counter()
             try:
                 alb, alb_tracks = await self.get_album_detail(sample_album_id)
                 ms = int((time.perf_counter() - t0) * 1000)
                 if alb and alb_tracks:
-                    results.append(CapabilityCheck("playlist", True, "ok", ms, f"歌单/专辑解析正常（样本 {len(alb_tracks)} 首）"))
+                    results.append(CapabilityCheck("playlist", False, "pending", ms, f"专辑解析正常（{len(alb_tracks)} 首）；歌单接口待实际链接验证"))
                 else:
-                    results.append(CapabilityCheck("playlist", False, "degraded", ms, "专辑详情返回为空"))
+                    results.append(CapabilityCheck("playlist", False, "degraded", ms, "专辑详情返回为空，歌单待验证"))
             except Exception as exc:
-                results.append(CapabilityCheck("playlist", False, "failed", int((time.perf_counter() - t0) * 1000), f"歌单/专辑探测失败: {exc}"))
+                results.append(CapabilityCheck("playlist", False, "failed", int((time.perf_counter() - t0) * 1000), f"专辑探测失败: {exc}"))
         else:
             results.append(CapabilityCheck("playlist", False, "pending", 0, "未单独探测歌单接口"))
         return results

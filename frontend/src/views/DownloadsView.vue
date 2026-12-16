@@ -488,13 +488,19 @@ async function submitFulfillUrl(confirm = false) {
   if (!fulfillModal.value.task || !fulfillModal.value.url.trim()) return;
   fulfillModal.value.loading = true;
   try {
-    await api.post(
+    const res = await api.post(
       `/api/downloads/${fulfillModal.value.task.id}/fulfill-url${confirm ? "?confirm_duration=true" : ""}`,
       { url: fulfillModal.value.url.trim() }
     );
     fulfillModal.value.open = false;
     await downloads.fetchSnapshot();
-    app.notify(`《${fulfillModal.value.task.title}》已从链接提取并入库！`, "success");
+    if (res?.status === "paused") {
+      app.notify(`《${fulfillModal.value.task.title}》提取已暂停`, "info");
+    } else if (res?.status === "completed") {
+      app.notify(`《${fulfillModal.value.task.title}》已从链接提取并入库！`, "success");
+    } else {
+      app.notify(res?.stage || "处理已更新", "info");
+    }
   } catch (e: any) {
     const mismatch = getDurationMismatch(e);
     if (mismatch) {

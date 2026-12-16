@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -53,6 +54,23 @@ def _normalize_quality_code(audio_format: str, bitrate_str: str) -> str:
     if kbps > 0:
         return "128k"
     return "auto"
+
+
+def compute_task_idem_key(
+    title: str,
+    artist: str,
+    version_tag: str,
+    quality: str,
+    allow_fallback: bool,
+    source: str,
+    song_id: str,
+) -> str:
+    ver = extract_version_tag(title or "", version_tag or "")
+    nk = build_norm_key(title or "", artist or "", ver)
+    eff_q = quality or "auto"
+    if allow_fallback:
+        return f"{nk}|{eff_q}|fb"
+    return f"{nk}|{eff_q}|strict|{source}:{song_id}"
 
 
 def _non_colliding_path(base_path: Path) -> Path:
@@ -127,7 +145,7 @@ class DownloadManager:
         self._current_speeds: dict[int, int] = {}
         self._enqueue_locks: dict[str, asyncio.Lock] = {}
         self._fulfill_locks: dict[int, asyncio.Lock] = {}
-        self._fulfill_tasks: dict[int, asyncio.Task] = {}
+        self._fulfill_inflight: dict[int, tuple[str, asyncio.Task]] = {}
 
     def _get_enqueue_lock(self, key: str) -> asyncio.Lock:
         lock = self._enqueue_locks.get(key)
@@ -248,9 +266,9 @@ class DownloadManager:
         running = self._active_tasks.get(task_id)
         if running and not running.done():
             running.cancel()
-        fulfilling = self._fulfill_tasks.get(task_id)
-        if fulfilling and not fulfilling.done():
-            fulfilling.cancel()
+        inflight = self._fulfill_inflight.get(task_id)
+        if inflight and not inflight[1].done():
+            inflight[1].cancel()
         async with AsyncSessionLocal() as session:
             task = await session.get(DownloadTask, task_id)
             if not task:
@@ -309,10 +327,38 @@ class DownloadManager:
 
                 if decision.status == "auto_ready" and decision.selected:
                     alt = decision.selected.track
+                    # Preserve original source & song_id before switching source (#03)
+                    extra = json.loads(task.extra_json or "{}")
+                    if not extra.get("origin_source"):
+                        extra["origin_source"] = task.source
+                    if not extra.get("origin_song_id"):
+                        extra["origin_song_id"] = task.song_id
+                    task.extra_json = json.dumps(extra, ensure_ascii=False)
+
+                    new_ver = "" if alt.version_tag in ("录音室版", "原版") else alt.version_tag
+                    new_key = compute_task_idem_key(
+                        task.title, task.artist, new_ver or task.version_tag,
+                        task.quality, bool(task.allow_fallback), alt.source, alt.song_id,
+                    )
+                    conflict = (
+                        await session.execute(
+                            select(DownloadTask).where(
+                                DownloadTask.id != task.id,
+                                DownloadTask.idempotency_key == new_key,
+                                DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                            )
+                        )
+                    ).scalars().first()
+                    if conflict:
+                        d = task_to_dict(conflict)
+                        d["conflict_reused"] = True
+                        return d
+
                     task.source = alt.source
                     task.song_id = alt.song_id
                     task.resolved_source = ""
                     task.resolved_song_id = ""
+                    task.idempotency_key = new_key
                     task.candidates_json = "[]"
                     task.status = "waiting"
                     task.stage = f"已切换至 {target_provider.display_name} 排队"
@@ -325,16 +371,67 @@ class DownloadManager:
                     task.candidates_json = json.dumps([c.to_dict() for c in decision.candidates], ensure_ascii=False)
                 else:
                     task.message = f"在 {target_provider.display_name} 未找到匹配的候选歌曲（保留原任务）"
-                await session.commit()
+                try:
+                    await session.commit()
+                except IntegrityError:
+                    await session.rollback()
+                    existing = (
+                        await session.execute(
+                            select(DownloadTask).where(
+                                DownloadTask.idempotency_key == task.idempotency_key,
+                                DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                            )
+                        )
+                    ).scalars().first()
+                    if existing:
+                        d = task_to_dict(existing)
+                        d["conflict_reused"] = True
+                        return d
+                    raise
                 d = task_to_dict(task)
                 event_bus.publish("task_update", d)
                 return d
 
+            new_key = compute_task_idem_key(
+                task.title, task.artist, task.version_tag,
+                task.quality, bool(task.allow_fallback), task.source, task.song_id,
+            )
+            conflict = (
+                await session.execute(
+                    select(DownloadTask).where(
+                        DownloadTask.id != task.id,
+                        DownloadTask.idempotency_key == new_key,
+                        DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                    )
+                )
+            ).scalars().first()
+            if conflict:
+                d = task_to_dict(conflict)
+                d["conflict_reused"] = True
+                return d
+
+            task.idempotency_key = new_key
             task.status = "waiting"
             task.stage = "重新排队"
             task.message = ""
             task.retry_count = 0
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                existing = (
+                    await session.execute(
+                        select(DownloadTask).where(
+                            DownloadTask.idempotency_key == new_key,
+                            DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                        )
+                    )
+                ).scalars().first()
+                if existing:
+                    d = task_to_dict(existing)
+                    d["conflict_reused"] = True
+                    return d
+                raise
             d = task_to_dict(task)
             event_bus.publish("task_update", d)
             return d
@@ -412,25 +509,36 @@ class DownloadManager:
             event_bus.publish("task_update", d)
             return d
 
+    async def _run_exclusive_fulfill(self, task_id: int, fingerprint: str, coro_factory) -> dict[str, Any]:
+        """Per-task exclusive fulfill coordinator: reuses identical in-flight request, rejects conflicting concurrent requests (#06)."""
+        inflight = self._fulfill_inflight.get(task_id)
+        if inflight and not inflight[1].done():
+            if inflight[0] == fingerprint:
+                return await asyncio.shield(inflight[1])
+            raise ValueError("该任务当前已有另一项补档操作正在进行，请等待完成后再试")
+
+        runner = asyncio.create_task(coro_factory())
+        self._fulfill_inflight[task_id] = (fingerprint, runner)
+        try:
+            return await asyncio.shield(runner)
+        finally:
+            cur = self._fulfill_inflight.get(task_id)
+            if cur and cur[1] is runner and runner.done():
+                self._fulfill_inflight.pop(task_id, None)
+
     async def fulfill_from_url(
         self,
         task_id: int,
         media_url: str,
         confirm_duration: bool = False,
     ) -> dict[str, Any]:
-        """Deduplicated, pause-aware, atomic URL audio extraction & library registration (#03, #04, #05)."""
-        existing = self._fulfill_tasks.get(task_id)
-        if existing and not existing.done():
-            return await asyncio.shield(existing)
-
-        coro = self._fulfill_from_url_impl(task_id, media_url, confirm_duration=confirm_duration)
-        runner = asyncio.create_task(coro)
-        self._fulfill_tasks[task_id] = runner
-        try:
-            return await asyncio.shield(runner)
-        finally:
-            if self._fulfill_tasks.get(task_id) is runner and runner.done():
-                self._fulfill_tasks.pop(task_id, None)
+        """Deduplicated, pause-aware, atomic URL audio extraction & library registration (#03, #04, #05, #06)."""
+        fp = f"url|{media_url.strip()}|{bool(confirm_duration)}"
+        return await self._run_exclusive_fulfill(
+            task_id,
+            fp,
+            lambda: self._fulfill_from_url_impl(task_id, media_url, confirm_duration=confirm_duration),
+        )
 
     async def _fulfill_from_url_impl(
         self,
@@ -663,8 +771,8 @@ class DownloadManager:
                                 lrc_target.write_text(lyric_text, encoding="utf-8")
                                 created_lrc = lrc_target
 
-                        # Register in library BEFORE committing task=completed so DB & disk stay atomic (#03)
-                        await register_downloaded_file(final_path, "custom_url", task.song_id)
+                        # Register in library IN THE SAME DB TRANSACTION as task=completed (#05)
+                        await register_downloaded_file(final_path, "custom_url", task.song_id, session=session)
 
                         task.resolved_source = "custom_url"
                         task.actual_format = real_fmt
@@ -676,7 +784,7 @@ class DownloadManager:
                         task.stage = "已从自定义链接补充入库"
                         task.message = duration_note
                         await session.commit()
-                    except Exception:
+                    except BaseException:
                         await session.rollback()
                         final_path.unlink(missing_ok=True)
                         if created_lrc and created_lrc.exists():
@@ -693,6 +801,10 @@ class DownloadManager:
                 if task:
                     task.status = "paused"
                     task.stage = "已暂停"
+                    task.progress = 0
+                    task.downloaded_bytes = 0
+                    task.file_path = ""
+                    task.file_size = 0
                     task.speed_bps = 0
                     await session.commit()
                     d = task_to_dict(task)
@@ -719,12 +831,30 @@ class DownloadManager:
         content: bytes,
         confirm_duration: bool = False,
     ) -> dict[str, Any]:
+        """Deduplicated, exclusive, single-TX upload fulfillment (#05, #06)."""
+        digest = hashlib.sha256(content).hexdigest()
+        fp = f"upload|{digest}|{bool(confirm_duration)}"
+        return await self._run_exclusive_fulfill(
+            task_id,
+            fp,
+            lambda: self._fulfill_from_upload_impl(task_id, filename, content, confirm_duration=confirm_duration),
+        )
+
+    async def _fulfill_from_upload_impl(
+        self,
+        task_id: int,
+        filename: str,
+        content: bytes,
+        confirm_duration: bool = False,
+    ) -> dict[str, Any]:
         """Save user-uploaded local audio file for a failed task, tag it with task metadata, and index into library."""
         ext = Path(filename).suffix.lstrip(".").lower() or "mp3"
         async with AsyncSessionLocal() as session:
             task = await session.get(DownloadTask, task_id)
             if not task:
                 raise KeyError("任务不存在")
+            if task.status == "completed" and task.file_path:
+                raise ValueError("该任务已入库完成，无需重复补档")
             template = await get_setting_value(session, "download.file_template", "${artist}/${album}/${title}")
             dl_lyric = (await get_setting_value(session, "download.lyric", "true")) == "true"
             embed_lyric = (await get_setting_value(session, "download.embed_lyric", "true")) == "true"
@@ -808,8 +938,8 @@ class DownloadManager:
                                 lrc_target.write_text(lyric_text, encoding="utf-8")
                                 created_lrc = lrc_target
 
-                        # Register in library BEFORE committing task=completed so DB & disk stay atomic (#03)
-                        await register_downloaded_file(final_path, "upload", task.song_id)
+                        # Register in library IN THE SAME DB TRANSACTION as task=completed (#05)
+                        await register_downloaded_file(final_path, "upload", task.song_id, session=session)
 
                         task.resolved_source = "upload"
                         task.actual_format = real_fmt
@@ -821,7 +951,7 @@ class DownloadManager:
                         task.stage = "已手动上传入库"
                         task.message = duration_note
                         await session.commit()
-                    except Exception:
+                    except BaseException:
                         await session.rollback()
                         final_path.unlink(missing_ok=True)
                         if created_lrc and created_lrc.exists():
@@ -1192,14 +1322,26 @@ class DownloadManager:
                     os.replace(tagged_tmp, final_path)
                     part_path = None
 
+                    created_lrc: Optional[Path] = None
+                    created_cover: Optional[Path] = None
                     try:
                         # Save sidecar .lrc only if not already present (protects manual lyrics, #01)
                         if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 0):
                             lrc_target.write_text(lyric_text, encoding="utf-8")
+                            created_lrc = lrc_target
                         if save_cover and cover_bytes:
                             cover_file = final_path.parent / "cover.jpg"
                             if not cover_file.exists():
                                 cover_file.write_bytes(cover_bytes)
+                                created_cover = cover_file
+
+                        # Register in library IN THE SAME DB TRANSACTION as task=completed (#05)
+                        lib_track = await register_downloaded_file(
+                            final_path,
+                            origin_source=task.resolved_source or task.source,
+                            origin_song_id=task.resolved_song_id or task.song_id,
+                            session=session,
+                        )
 
                         rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
                         task.file_path = rel_path
@@ -1209,14 +1351,13 @@ class DownloadManager:
                         if lyric_failed:
                             task.message = (task.message + " · " if task.message else "") + "音频已入库，未获取到歌词，可单独重试补歌词"
                         await session.commit()
-
-                        lib_track = await register_downloaded_file(
-                            final_path,
-                            origin_source=task.resolved_source or task.source,
-                            origin_song_id=task.resolved_song_id or task.song_id,
-                        )
-                    except Exception:
+                    except BaseException:
+                        await session.rollback()
                         final_path.unlink(missing_ok=True)
+                        if created_lrc and created_lrc.exists():
+                            created_lrc.unlink(missing_ok=True)
+                        if created_cover and created_cover.exists():
+                            created_cover.unlink(missing_ok=True)
                         raise
                     d = task_to_dict(task)
                     if lib_track:
@@ -1243,6 +1384,10 @@ class DownloadManager:
                         task.status = "failed"
                         task.stage = "下载失败"
                         task.message = str(exc)
+                    task.progress = 0
+                    task.downloaded_bytes = 0
+                    task.file_path = ""
+                    task.file_size = 0
                     task.speed_bps = 0
                     await session.commit()
                     event_bus.publish("task_update", task_to_dict(task))

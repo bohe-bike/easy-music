@@ -472,7 +472,15 @@ async function syncMonitorNow(id: number) {
   try {
     const res = await api.post(`/api/monitors/${id}/sync`);
     await loadMonitors();
-    app.notify(`同步完成：新增入队 ${res.new_enqueued} 首`, "success");
+    if (res?.skipped_incomplete) {
+      app.notify(res.message || "清单不完整，本次已跳过同步以保护基准", "error");
+    } else if (res?.baseline_established && res.enabled === false) {
+      app.notify(`已补建基准（共 ${res.track_count} 首），当前仍为暂停状态，可点击启用定时同步`, "info");
+    } else if (res?.baseline_established) {
+      app.notify(`已建立基准（共 ${res.track_count} 首），今后仅同步新增`, "success");
+    } else {
+      app.notify(`同步完成：新增入队 ${res.new_enqueued} 首`, "success");
+    }
   } catch (e: any) {
     app.notify(e?.message || "同步失败", "error");
   }

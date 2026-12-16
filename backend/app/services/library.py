@@ -257,8 +257,9 @@ async def register_downloaded_file(
     file_path: Path,
     origin_source: str = "",
     origin_song_id: str = "",
+    session: Optional[Any] = None,
 ) -> Optional[LibraryTrack]:
-    """Immediately index a newly downloaded audio file into library_tracks."""
+    """Immediately index a newly downloaded audio file into library_tracks (supports caller-owned DB transaction, #05)."""
     music_root = Path(settings.music_dir)
     try:
         rel_path = file_path.relative_to(music_root).as_posix()
@@ -268,18 +269,27 @@ async def register_downloaded_file(
     meta["origin_source"] = origin_source
     meta["origin_song_id"] = origin_song_id
 
-    async with AsyncSessionLocal() as session:
-        res = await session.execute(select(LibraryTrack).where(LibraryTrack.rel_path == rel_path))
+    async def _upsert(db) -> LibraryTrack:
+        res = await db.execute(select(LibraryTrack).where(LibraryTrack.rel_path == rel_path))
         row = res.scalar_one_or_none()
         if row is None:
             row = LibraryTrack(**meta)
-            session.add(row)
+            db.add(row)
         else:
             for k, v in meta.items():
                 setattr(row, k, v)
             row.is_offline = False
-        await session.commit()
-        await session.refresh(row)
+        return row
+
+    if session is not None:
+        row = await _upsert(session)
+        await session.flush()
+        return row
+
+    async with AsyncSessionLocal() as own_session:
+        row = await _upsert(own_session)
+        await own_session.commit()
+        await own_session.refresh(row)
         return row
 
 

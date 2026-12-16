@@ -103,10 +103,14 @@ async def parse_spotify_url(url: str) -> Optional[PlaylistParseResult]:
         except Exception:
             expected_total = 0
 
+    missing_id_count = sum(1 for t in tracks if not (t.song_id or "").strip())
     is_complete = True
     incomplete_reason = ""
     if kind != "track":
-        if expected_total > 0:
+        if missing_id_count > 0:
+            is_complete = False
+            incomplete_reason = f"Spotify 清单有 {missing_id_count}/{len(tracks)} 首曲目缺少可识别 ID，无法可靠建立基准"
+        elif expected_total > 0:
             if len(tracks) < expected_total:
                 is_complete = False
                 incomplete_reason = f"Spotify 清单仅获取到 {len(tracks)}/{expected_total} 首（可能被截断）"

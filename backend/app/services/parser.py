@@ -556,15 +556,17 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
             allow_fb = mon.cross_source_fallback
 
         parsed = await parse_any_url(url)
+        missing_ids = sum(1 for t in parsed.tracks if not (t.song_id or "").strip())
         current_ids = list(dict.fromkeys(f"{t.source}:{t.song_id}" for t in parsed.tracks if t.song_id))
 
-        # Guard BOTH initial baseline AND ongoing incremental sync against empty/incomplete snapshots (#01)
-        if not current_ids or not parsed.is_complete:
-            msg = (
-                parsed.incomplete_reason
-                if (current_ids and not parsed.is_complete)
-                else "拉取到空歌单，本次跳过同步以保护基准"
-            )
+        # Guard BOTH initial baseline AND ongoing incremental sync against empty/incomplete/missing-ID snapshots (#01)
+        if not current_ids or not parsed.is_complete or missing_ids > 0:
+            if missing_ids > 0:
+                msg = f"歌单中有 {missing_ids} 首曲目缺少可识别 ID，本次跳过同步以保护基准"
+            elif current_ids and not parsed.is_complete:
+                msg = parsed.incomplete_reason or "清单不完整，本次跳过同步以保护基准"
+            else:
+                msg = "拉取到空歌单，本次跳过同步以保护基准"
             prev_track_count = 0
             async with AsyncSessionLocal() as session:
                 mon = await session.get(PlaylistMonitor, monitor_id)
@@ -586,7 +588,7 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
 
         # If baseline was never established (e.g. migrated monitor or prior parse error), build baseline ONLY (#03)
         if not baseline_ok:
-
+            mon_enabled = False
             async with AsyncSessionLocal() as session:
                 mon = await session.get(PlaylistMonitor, monitor_id)
                 if mon:
@@ -599,9 +601,20 @@ async def sync_monitor(monitor_id: int) -> dict[str, Any]:
                     mon.last_new_count = 0
                     mon.last_review_count = 0
                     mon.last_synced_at = datetime.utcnow()
-                    mon.last_message = f"已建立基准（共 {len(current_ids)} 首），今后仅同步新增"
+                    mon_enabled = bool(mon.enabled)
+                    mon.last_message = (
+                        f"已建立基准（共 {len(current_ids)} 首），今后仅同步新增"
+                        if mon_enabled
+                        else f"已建立基准（共 {len(current_ids)} 首），当前仍为暂停状态，可手动启用定时同步"
+                    )
                     await session.commit()
-            return {"track_count": len(current_ids), "new_enqueued": 0, "needs_review": 0, "baseline_established": True}
+            return {
+                "track_count": len(current_ids),
+                "new_enqueued": 0,
+                "needs_review": 0,
+                "baseline_established": True,
+                "enabled": mon_enabled,
+            }
 
         # Process newly added tracks PLUS previously unmatched pending tracks, deduplicated by (source, song_id) (#04)
         to_process: list[TrackItem] = []

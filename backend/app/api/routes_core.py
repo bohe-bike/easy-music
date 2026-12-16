@@ -413,18 +413,51 @@ async def confirm_task_candidate(task_id: int, candidate_index: int = Query(defa
             task.quality = "auto"
         ver = chosen.get("version_tag") or ""
         task.version_tag = "" if ver in ("录音室版", "原版") else ver
-        # Refresh idempotency_key after confirmation so active dedup stays consistent (#02)
-        from app.services.matcher import build_norm_key
-        nk = build_norm_key(task.title, task.artist, task.version_tag)
-        if task.allow_fallback:
-            task.idempotency_key = f"{nk}|{task.quality}|fb"
-        else:
-            task.idempotency_key = f"{nk}|{task.quality}|strict|{task.source}:{task.song_id}"
+        # Refresh idempotency_key after confirmation and handle active-task conflict without HTTP 500 (#02)
+        from sqlalchemy.exc import IntegrityError
+        from app.services.downloader import compute_task_idem_key
+
+        new_key = compute_task_idem_key(
+            task.title, task.artist, task.version_tag,
+            task.quality, bool(task.allow_fallback), task.source, task.song_id,
+        )
+        conflict = (
+            await session.execute(
+                select(DownloadTask).where(
+                    DownloadTask.id != task.id,
+                    DownloadTask.idempotency_key == new_key,
+                    DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                )
+            )
+        ).scalars().first()
+        if conflict:
+            d = task_to_dict(conflict)
+            d["conflict_reused"] = True
+            await session.rollback()
+            return d
+
+        task.idempotency_key = new_key
         task.status = "waiting"
         task.stage = "已确认版本，重新排队"
         task.message = ""
         task.candidates_json = "[]"
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            existing = (
+                await session.execute(
+                    select(DownloadTask).where(
+                        DownloadTask.idempotency_key == new_key,
+                        DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                    )
+                )
+            ).scalars().first()
+            if existing:
+                d = task_to_dict(existing)
+                d["conflict_reused"] = True
+                return d
+            raise
         d = task_to_dict(task)
         event_bus.publish("task_update", d)
         return d
@@ -455,22 +488,47 @@ async def clear_download_records(scope: str = Query(default="completed")):
 
 @router.post("/downloads/retry-all-failed", dependencies=[Depends(require_auth)])
 async def retry_all_failed():
+    """Retry ONLY failed tasks (never wipe needs_review candidates, #04) and handle active-key conflicts per item (#02)."""
+    from app.services.downloader import compute_task_idem_key
+
+    retried = 0
+    skipped_conflicts = 0
     async with AsyncSessionLocal() as session:
+        active_keys = set(
+            (
+                await session.execute(
+                    select(DownloadTask.idempotency_key).where(
+                        DownloadTask.status.in_(["waiting", "downloading", "tagging", "paused"]),
+                        DownloadTask.idempotency_key != "",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
         rows = (
             await session.execute(
-                select(DownloadTask).where(DownloadTask.status.in_(["failed", "needs_review"]))
+                select(DownloadTask).where(DownloadTask.status == "failed").order_by(DownloadTask.id.asc())
             )
         ).scalars().all()
         for r in rows:
             if r.version_tag in ("录音室版", "原版"):
                 r.version_tag = ""
+            new_key = compute_task_idem_key(
+                r.title, r.artist, r.version_tag, r.quality, bool(r.allow_fallback), r.source, r.song_id
+            )
+            if new_key in active_keys:
+                skipped_conflicts += 1
+                continue
+            active_keys.add(new_key)
+            r.idempotency_key = new_key
             r.status = "waiting"
             r.stage = "批量重试排队"
             r.retry_count = 0
             r.message = ""
-            r.candidates_json = "[]"
+            retried += 1
         await session.commit()
-    return {"retried": len(rows)}
+    return {"retried": retried, "skipped_conflicts": skipped_conflicts}
 
 
 @router.get("/events", dependencies=[Depends(require_auth)])
