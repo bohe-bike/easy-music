@@ -41,6 +41,77 @@
           {{ line.text }}
         </button>
       </div>
+
+      <!-- Mobile Now-Playing Progress Bar & Controls inside Lyrics Sheet -->
+      <div class="md:hidden pt-3 border-t space-y-2.5 shrink-0" style="border-color: var(--border-subtle)">
+        <div class="space-y-0.5">
+          <input
+            type="range"
+            min="0"
+            :max="effectiveDuration || 1"
+            step="0.5"
+            :value="displayedTime"
+            :disabled="!player.currentTrack || effectiveDuration <= 0"
+            :style="{ '--pct': `${progressPct}%` }"
+            :aria-valuetext="`${formatDuration(displayedTime * 1000)} / ${formatDuration(effectiveDuration * 1000)}`"
+            aria-label="播放进度"
+            @pointerdown="onSeekStart"
+            @touchstart.passive="onSeekStart"
+            @input="onSeekInput"
+            @change="onSeekCommit"
+            @pointerup="onSeekEnd"
+            @pointercancel="onSeekEnd"
+            @touchend="onSeekEnd"
+            @touchcancel="onSeekEnd"
+            class="em-slider em-slider--touch w-full"
+          />
+          <div class="flex items-center justify-between text-[11px] tabular-nums" style="color: var(--text-muted)">
+            <span>{{ formatDuration(displayedTime * 1000) }}</span>
+            <span>{{ formatDuration(effectiveDuration * 1000) }}</span>
+          </div>
+        </div>
+        <div class="flex items-center justify-between px-1">
+          <button
+            @click="player.cycleMode()"
+            class="p-2 rounded-lg hover:bg-white/10"
+            style="color: var(--text-secondary)"
+            :title="modeTitle"
+            :aria-label="modeTitle"
+          >
+            <Shuffle v-if="player.mode === 'shuffle'" class="w-4 h-4" style="color: var(--accent)" />
+            <Repeat1 v-else-if="player.mode === 'repeat_one'" class="w-4 h-4" style="color: var(--accent)" />
+            <Repeat v-else class="w-4 h-4" />
+          </button>
+          <div class="flex items-center gap-4">
+            <button @click="player.prev()" class="p-2 rounded-lg hover:bg-white/10" aria-label="上一首">
+              <SkipBack class="w-5 h-5" />
+            </button>
+            <button
+              @click="player.togglePlay()"
+              class="w-11 h-11 !rounded-full flex items-center justify-center btn-primary shadow-md"
+              :disabled="!player.currentTrack"
+              aria-label="播放或暂停"
+            >
+              <Pause v-if="player.playing" class="w-5 h-5" />
+              <Play v-else class="w-5 h-5 ml-0.5" />
+            </button>
+            <button @click="player.next()" class="p-2 rounded-lg hover:bg-white/10" aria-label="下一首">
+              <SkipForward class="w-5 h-5" />
+            </button>
+          </div>
+          <button
+            v-if="player.currentTrack && !player.currentTrack.local_id"
+            @click="downloadCurrent"
+            class="p-2 rounded-lg hover:bg-white/10"
+            style="color: var(--text-secondary)"
+            title="下载当前歌曲"
+            aria-label="下载当前歌曲"
+          >
+            <Download class="w-4 h-4" />
+          </button>
+          <span v-else class="w-8" />
+        </div>
+      </div>
     </div>
   </div>
 
@@ -99,9 +170,37 @@
 
   <!-- Persistent Bottom Mini-Player -->
   <div class="fixed bottom-14 md:bottom-0 left-0 right-0 z-30 h-16 md:h-20 glass-bar px-3 md:px-6 flex items-center gap-2.5 md:gap-6">
-    <!-- Mobile thin top progress bar -->
-    <div class="md:hidden absolute top-0 left-0 right-0 h-[2px]" style="background: var(--slider-track)">
-      <div class="h-full transition-all duration-300" style="background: var(--accent)" :style="{ width: `${progressPct}%` }" />
+    <!-- Mobile floating seek timestamp pill while dragging -->
+    <div
+      v-if="isSeeking && player.currentTrack"
+      class="md:hidden absolute -top-9 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full text-[11px] font-medium tabular-nums shadow-lg pointer-events-none"
+      style="background: var(--bg-elevated); border: 1px solid var(--border-strong); color: var(--accent)"
+    >
+      {{ formatDuration(displayedTime * 1000) }} / {{ formatDuration(effectiveDuration * 1000) }}
+    </div>
+
+    <!-- Mobile interactive top-edge seekable progress bar (generous 24px touch hit target) -->
+    <div class="md:hidden absolute -top-[11px] left-0 right-0 z-10" @click.stop>
+      <input
+        type="range"
+        min="0"
+        :max="effectiveDuration || 1"
+        step="0.5"
+        :value="displayedTime"
+        :disabled="!player.currentTrack || effectiveDuration <= 0"
+        :style="{ '--pct': `${progressPct}%` }"
+        :aria-valuetext="`${formatDuration(displayedTime * 1000)} / ${formatDuration(effectiveDuration * 1000)}`"
+        aria-label="播放进度"
+        @pointerdown="onSeekStart"
+        @touchstart.passive="onSeekStart"
+        @input="onSeekInput"
+        @change="onSeekCommit"
+        @pointerup="onSeekEnd"
+        @pointercancel="onSeekEnd"
+        @touchend="onSeekEnd"
+        @touchcancel="onSeekEnd"
+        class="em-slider em-slider--edge w-full"
+      />
     </div>
 
     <!-- Left: Cover + Track Info -->
@@ -163,22 +262,32 @@
         </button>
       </div>
 
-      <div class="hidden md:flex items-center gap-2.5 w-full mt-2">
+      <div class="hidden md:flex items-center gap-2.5 w-full mt-1">
         <span class="text-[11px] w-10 text-right tabular-nums" style="color: var(--text-muted)">
-          {{ formatDuration(player.currentTime * 1000) }}
+          {{ formatDuration(displayedTime * 1000) }}
         </span>
         <input
           type="range"
           min="0"
-          :max="player.duration || 1"
+          :max="effectiveDuration || 1"
           step="0.5"
-          :value="player.currentTime"
+          :value="displayedTime"
+          :disabled="!player.currentTrack || effectiveDuration <= 0"
           :style="{ '--pct': `${progressPct}%` }"
-          @input="player.seek(Number(($event.target as HTMLInputElement).value))"
+          :aria-valuetext="`${formatDuration(displayedTime * 1000)} / ${formatDuration(effectiveDuration * 1000)}`"
+          aria-label="播放进度"
+          @pointerdown="onSeekStart"
+          @touchstart.passive="onSeekStart"
+          @input="onSeekInput"
+          @change="onSeekCommit"
+          @pointerup="onSeekEnd"
+          @pointercancel="onSeekEnd"
+          @touchend="onSeekEnd"
+          @touchcancel="onSeekEnd"
           class="em-slider flex-1"
         />
         <span class="text-[11px] w-10 tabular-nums" style="color: var(--text-muted)">
-          {{ formatDuration((player.duration || (player.currentTrack?.duration_ms || 0) / 1000) * 1000) }}
+          {{ formatDuration(effectiveDuration * 1000) }}
         </span>
       </div>
     </div>
@@ -266,6 +375,48 @@ const lyricContainer = ref<HTMLElement | null>(null);
 const lyricLineEls: Record<number, HTMLElement> = {};
 let userScrollingUntil = 0;
 
+const isSeeking = ref(false);
+const seekDraftSec = ref(0);
+
+const effectiveDuration = computed(() => {
+  if (player.duration && isFinite(player.duration) && player.duration > 0) return player.duration;
+  return (player.currentTrack?.duration_ms || 0) / 1000;
+});
+
+const displayedTime = computed(() => (isSeeking.value ? seekDraftSec.value : player.currentTime));
+
+function onSeekStart() {
+  if (!player.currentTrack || effectiveDuration.value <= 0) return;
+  isSeeking.value = true;
+  seekDraftSec.value = player.currentTime;
+}
+
+function onSeekInput(e: Event) {
+  const val = Number((e.target as HTMLInputElement).value);
+  if (!isFinite(val)) return;
+  seekDraftSec.value = val;
+  if (!isSeeking.value) {
+    // Keyboard ArrowLeft/ArrowRight or direct click without pointerdown
+    player.seek(val);
+  }
+}
+
+function onSeekCommit(e: Event) {
+  const val = Number((e.target as HTMLInputElement).value);
+  if (isFinite(val)) {
+    seekDraftSec.value = val;
+    player.seek(val);
+  }
+  isSeeking.value = false;
+}
+
+function onSeekEnd() {
+  if (isSeeking.value) {
+    player.seek(seekDraftSec.value);
+    isSeeking.value = false;
+  }
+}
+
 function setLyricLineRef(el: any, idx: number) {
   if (el instanceof HTMLElement) {
     lyricLineEls[idx] = el;
@@ -294,8 +445,9 @@ const modeTitle = computed(() => {
 });
 
 const progressPct = computed(() => {
-  if (!player.duration || player.duration <= 0) return 0;
-  return Math.max(0, Math.min(100, (player.currentTime / player.duration) * 100));
+  const dur = effectiveDuration.value;
+  if (!dur || dur <= 0) return 0;
+  return Math.max(0, Math.min(100, (displayedTime.value / dur) * 100));
 });
 
 const activeLyricIndex = computed(() => {
