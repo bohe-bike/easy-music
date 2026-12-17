@@ -173,6 +173,38 @@ async def get_song_lyric(
     return {"lyric": lrc}
 
 
+@router.post("/stream/{source}/{song_id}/warm", dependencies=[Depends(require_auth)])
+async def warm_online_stream(
+    source: str,
+    song_id: str,
+    quality: str = Query(default="320k"),
+    title: str = Query(default=""),
+    artist: str = Query(default=""),
+    album: str = Query(default=""),
+    duration_ms: int = Query(default=0),
+    version_tag: str = Query(default=""),
+):
+    """Pre-resolve and cache the next track's playable stream URL to minimize track-switch gap on mobile."""
+    stream_res, _ = await resolve_cross_source_stream(
+        source=source,
+        song_id=song_id,
+        title=title,
+        artist=artist,
+        album=album,
+        duration_ms=duration_ms,
+        version_tag=version_tag,
+        quality=quality,
+        use_cache=True,
+    )
+    if not stream_res or not stream_res.url:
+        return {"ok": False, "resolved_source": "", "is_trial": False}
+    return {
+        "ok": True,
+        "resolved_source": stream_res.resolved_source or source,
+        "is_trial": bool(stream_res.is_trial),
+    }
+
+
 @router.get("/stream/{source}/{song_id}", dependencies=[Depends(require_auth)])
 async def proxy_online_stream(
     source: str,

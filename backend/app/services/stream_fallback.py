@@ -12,7 +12,7 @@ from app.services.matcher import (
     split_artists,
 )
 
-_CACHE_TTL_SEC = 300.0
+_CACHE_TTL_SEC = 600.0
 _CACHE_MAX_SIZE = 256
 _stream_cache: dict[tuple, tuple[float, StreamResult]] = {}
 
