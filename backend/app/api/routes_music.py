@@ -23,6 +23,7 @@ from app.models.schemas import (
 from app.providers.registry import registry
 from app.services.lrclib import fetch_lrclib_lyric
 from app.services.matcher import build_norm_key, evaluate_candidates
+from app.services.stream_fallback import resolve_cross_source_stream
 from app.services.parser import (
     get_parse_batch,
     parse_any_url,
@@ -140,6 +141,7 @@ async def get_song_lyric(
     song_id: str,
     title: str = "",
     artist: str = "",
+    album: str = "",
     duration_ms: int = Query(default=0),
     version_tag: str = Query(default=""),
 ):
@@ -150,16 +152,24 @@ async def get_song_lyric(
             lrc = await p.get_lyric(song_id)
         except Exception:
             lrc = ""
-    if not lrc and title and source != "kw" and registry.is_enabled("kw"):
-        try:
-            found, _ = await registry.kw.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
-            dec = evaluate_candidates(title, artist, "", duration_ms, version_tag, found, requested_quality="auto")
-            if dec.status == "auto_ready" and dec.selected:
-                lrc = await registry.kw.get_lyric(dec.selected.track.song_id)
-        except Exception:
-            pass
     if not lrc and title:
-        lrc = await fetch_lrclib_lyric(title, artist, duration_ms=duration_ms, version_tag=version_tag)
+        for pname in registry.priority_order:
+            if pname == source or not registry.is_enabled(pname):
+                continue
+            alt_p = registry.get(pname)
+            if not alt_p:
+                continue
+            try:
+                found, _ = await alt_p.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
+                dec = evaluate_candidates(title, artist, album, duration_ms, version_tag, found, requested_quality="auto")
+                if dec.status == "auto_ready" and dec.selected:
+                    lrc = await alt_p.get_lyric(dec.selected.track.song_id)
+                    if lrc:
+                        break
+            except Exception:
+                continue
+    if not lrc and title:
+        lrc = await fetch_lrclib_lyric(title, artist, album=album, duration_ms=duration_ms, version_tag=version_tag)
     return {"lyric": lrc}
 
 
@@ -171,29 +181,22 @@ async def proxy_online_stream(
     quality: str = Query(default="320k"),
     title: str = Query(default=""),
     artist: str = Query(default=""),
+    album: str = Query(default=""),
     duration_ms: int = Query(default=0),
     version_tag: str = Query(default=""),
 ):
-    """Stream online preview audio through backend using unified proxy client & verified fallback (#07, #10)."""
-    p = registry.get(source)
-    stream_res = None
-    if p and registry.is_enabled(source):
-        try:
-            stream_res = await p.get_stream_url(song_id, quality=quality)
-        except Exception:
-            stream_res = None
-
-    # Auto-fallback to Kuwo ONLY on strict auto_ready match (rejects Live/Remix/duration mismatch) (#07)
-    if (not stream_res or stream_res.is_trial) and title and source != "kw" and registry.is_enabled("kw"):
-        try:
-            found, _ = await registry.kw.search_songs(f"{title} {artist}".strip(), page=1, page_size=5)
-            dec = evaluate_candidates(title, artist, "", duration_ms, version_tag, found, requested_quality="auto")
-            if dec.status == "auto_ready" and dec.selected:
-                alt = await registry.kw.get_stream_url(dec.selected.track.song_id, quality="320k")
-                if alt and alt.url:
-                    stream_res = alt
-        except Exception:
-            pass
+    """Stream online preview audio through backend using unified proxy client & multi-source verified fallback (#07, #10)."""
+    stream_res, _ = await resolve_cross_source_stream(
+        source=source,
+        song_id=song_id,
+        title=title,
+        artist=artist,
+        album=album,
+        duration_ms=duration_ms,
+        version_tag=version_tag,
+        quality=quality,
+        use_cache=True,
+    )
 
     if not stream_res or not stream_res.url:
         raise HTTPException(status_code=404, detail="当前曲目暂无法获取试听直链")

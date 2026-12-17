@@ -25,6 +25,12 @@ VERSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 BRACKET_RE = re.compile(r"[\(\[（【]([^()\[\]（）【】]+)[\)\]）】]")
+TRAILING_OST_RE = re.compile(r"\s*[-–—]\s*《[^》]+》.*$")
+OST_BRACKET_RE = re.compile(
+    r"(?:《[^》]+》|主题曲|插曲|片尾曲|片头曲|推广曲|宣传曲|原声|电视剧|电影|影视|动画|游戏|\bost\b)",
+    re.IGNORECASE,
+)
+STRICT_VERSION_KEEP_RE = re.compile(r"(?:tv\s*版|tv\s*size|short\s*ver|完整版|加长版)", re.IGNORECASE)
 CLEAN_PUNCT_RE = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
 QUALITY_RANK = {"flac": 3, "320k": 2, "192k": 1, "128k": 0}
 DEFAULT_STUDIO_LABELS = {"录音室版", "原版", "studio", "original"}
@@ -50,17 +56,25 @@ def normalize_text(text: str) -> str:
 
 
 def normalize_base_title(title: str) -> str:
-    """Strip bracketed version annotations for base title comparison."""
+    """Strip bracketed version/OST annotations for base title comparison."""
     if not title:
         return ""
     s = unicodedata.normalize("NFKC", title)
+
+    # Strip trailing "-《剧名》电视剧插曲" style OST subtitles (never strips version tags like "- Live")
+    if not STRICT_VERSION_KEEP_RE.search(s):
+        s = TRAILING_OST_RE.sub("", s)
 
     def _repl(m: re.Match[str]) -> str:
         inner = m.group(1)
         for _, pat in VERSION_PATTERNS:
             if pat.search(m.group(0)):
                 return ""
+        if STRICT_VERSION_KEEP_RE.search(inner):
+            return m.group(0)
         if re.search(r"(?:feat\.?|ft\.?|版|ver\.?)", inner, re.IGNORECASE):
+            return ""
+        if OST_BRACKET_RE.search(inner):
             return ""
         return m.group(0)
 

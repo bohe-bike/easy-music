@@ -16,6 +16,7 @@ from app.models.db_models import DailyRecommendation, DislikedTrack, LibraryTrac
 from app.models.schemas import TrackItem
 from app.providers.registry import registry
 from app.services.matcher import build_norm_key, split_artists
+from app.services.stream_fallback import resolve_cross_source_stream
 
 
 def current_recommend_date() -> str:
@@ -125,6 +126,52 @@ async def _generate_candidates(
         )
         return True
 
+    has_alt_providers = any(p.name != "netease" for p in registry.enabled_providers())
+
+    async def _resolve_playable_netease(track: TrackItem) -> Optional[tuple[TrackItem, str]]:
+        """
+        Keep NetEase recommendation metadata, but when a NetEase VIP/paid track only returns a
+        trial preview (no VIP), resolve its audio source from another enabled provider.
+        Returns (playable_track, alt_provider_label) or None if only a trial clip exists everywhere.
+        """
+        if track.source != "netease" or not has_alt_providers:
+            return track, ""
+        fee = int((track.extra or {}).get("fee") or 0)
+        if fee not in (1, 4) and not track.is_trial_only:
+            return track, ""
+        stream_res, alt_track = await resolve_cross_source_stream(
+            source=track.source,
+            song_id=track.song_id,
+            title=track.title,
+            artist=track.artist,
+            album=track.album,
+            duration_ms=track.duration_ms,
+            version_tag=track.version_tag,
+            quality="320k",
+            use_cache=True,
+        )
+        if not stream_res or not stream_res.url or stream_res.is_trial:
+            return None
+        if alt_track is None:
+            return track, ""
+        alt_provider = registry.get(alt_track.source)
+        alt_label = alt_provider.display_name if alt_provider else alt_track.source
+        merged = TrackItem(
+            source=alt_track.source,
+            song_id=alt_track.song_id,
+            title=track.title,
+            artist=track.artist,
+            artists=track.artists or alt_track.artists,
+            album=track.album or alt_track.album,
+            album_id=alt_track.album_id or track.album_id,
+            cover_url=track.cover_url or alt_track.cover_url,
+            duration_ms=track.duration_ms or alt_track.duration_ms,
+            qualities=alt_track.qualities or track.qualities,
+            version_tag=track.version_tag or alt_track.version_tag,
+            extra={"origin_recommend_source": "netease", "origin_recommend_song_id": track.song_id},
+        )
+        return merged, alt_label
+
     # Route C: NetEase native daily recommend (when cookie configured)
     quota_c = max(0, int(target_count * w_c))
     if ne_enabled and quota_c > 0 and ne.cookie:
@@ -133,7 +180,15 @@ async def _generate_candidates(
             random.shuffle(daily_songs)
             added_c = 0
             for s in daily_songs:
-                if _add_candidate(s, "C", "网易云每日推荐"):
+                nk = build_norm_key(s.title, s.artist, s.version_tag)
+                if not nk or nk in seen_keys:
+                    continue
+                resolved = await _resolve_playable_netease(s)
+                if not resolved:
+                    continue
+                playable, alt_label = resolved
+                reason_c = f"网易云每日推荐 · {alt_label}音源" if alt_label else "网易云每日推荐"
+                if _add_candidate(playable, "C", reason_c):
                     added_c += 1
                     if added_c >= quota_c:
                         break
@@ -158,7 +213,16 @@ async def _generate_candidates(
                     continue
                 simi = await ne.get_similar_songs(ne_id)
                 for s in simi:
-                    if _add_candidate(s, "B", f"与曲库《{seed.title}》风格相似", seed_artist=seed.artist, seed_title=seed.title):
+                    nk = build_norm_key(s.title, s.artist, s.version_tag)
+                    if not nk or nk in seen_keys:
+                        continue
+                    resolved = await _resolve_playable_netease(s)
+                    if not resolved:
+                        continue
+                    playable, alt_label = resolved
+                    base_reason = f"与曲库《{seed.title}》风格相似"
+                    reason_b = f"{base_reason} · {alt_label}音源" if alt_label else base_reason
+                    if _add_candidate(playable, "B", reason_b, seed_artist=seed.artist, seed_title=seed.title):
                         added_b += 1
                         if added_b >= quota_b:
                             break

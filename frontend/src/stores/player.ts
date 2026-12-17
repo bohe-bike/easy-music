@@ -99,6 +99,7 @@ export const usePlayerStore = defineStore("player", () => {
       quality: tr.quality || "320k",
       title: tr.title,
       artist: tr.artist,
+      album: tr.album || "",
       duration_ms: String(tr.duration_ms || 0),
       version_tag: tr.version_tag || "",
     });
@@ -116,6 +117,7 @@ export const usePlayerStore = defineStore("player", () => {
         const qs = new URLSearchParams({
           title: tr.title,
           artist: tr.artist,
+          album: tr.album || "",
           duration_ms: String(tr.duration_ms || 0),
           version_tag: tr.version_tag || "",
         });

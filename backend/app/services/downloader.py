@@ -1054,26 +1054,50 @@ class DownloadManager:
             requested_quality=task.quality,
         )
 
-        # Try auto-selected candidate and verify actual stream format/bitrate matches requested quality (#08)
-        if decision.status == "auto_ready" and decision.selected:
-            alt_track = decision.selected.track
-            alt_provider = registry.get(alt_track.source)
-            if alt_provider:
-                st = await alt_provider.get_stream_url(alt_track.song_id, decision.selected.chosen_quality)
-                if st and st.url and not st.is_trial:
-                    st_fmt = (st.audio_format or "").lstrip(".").lower()
-                    st_kbps = _parse_bitrate_kbps(st.bitrate)
-                    if task.quality == "flac" and st_fmt not in LOSSLESS_FORMATS:
-                        cand_dict = decision.selected.to_dict()
-                        cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
-                        cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（非 FLAC），请确认降质"
-                        return None, "跨源直链非 FLAC 无损，需确认降质", [cand_dict]
-                    if task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 300:
-                        cand_dict = decision.selected.to_dict()
-                        cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
-                        cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（低于 320K），请确认降质"
-                        return None, "跨源直链低于 320K，需确认降质", [cand_dict]
-                    return st, f"已跨源匹配 {alt_provider.display_name}", None
+        # Try auto-selected & all other strict-matching candidates in ranked order (#08)
+        if decision.status == "auto_ready" and decision.candidates:
+            orig_ver = extract_version_tag(task.title, clean_ver)
+            downgraded_cands: list[dict] = []
+            downgrade_msg = ""
+            for cand in decision.candidates:
+                if not (
+                    cand.title_exact
+                    and cand.artist_exact
+                    and cand.version_tag.lower() == orig_ver.lower()
+                    and cand.both_durations_known
+                    and cand.duration_diff_ms <= 3000
+                    and not cand.track.is_trial_only
+                ):
+                    continue
+                alt_track = cand.track
+                alt_provider = registry.get(alt_track.source)
+                if not alt_provider:
+                    continue
+                try:
+                    st = await alt_provider.get_stream_url(alt_track.song_id, cand.chosen_quality)
+                except Exception:
+                    continue
+                if not st or not st.url or st.is_trial:
+                    continue
+                st_fmt = (st.audio_format or "").lstrip(".").lower()
+                st_kbps = _parse_bitrate_kbps(st.bitrate)
+                if task.quality == "flac" and st_fmt not in LOSSLESS_FORMATS:
+                    cand_dict = cand.to_dict()
+                    cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
+                    cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（非 FLAC），请确认降质"
+                    downgraded_cands.append(cand_dict)
+                    downgrade_msg = downgrade_msg or "跨源直链非 FLAC 无损，需确认降质"
+                    continue
+                if task.quality == "320k" and st_fmt not in LOSSLESS_FORMATS and 0 < st_kbps < 300:
+                    cand_dict = cand.to_dict()
+                    cand_dict["chosen_quality"] = _normalize_quality_code(st_fmt, st.bitrate)
+                    cand_dict["diff_summary"] = f"实际直链仅 {st_fmt.upper()} {st.bitrate}（低于 320K），请确认降质"
+                    downgraded_cands.append(cand_dict)
+                    downgrade_msg = downgrade_msg or "跨源直链低于 320K，需确认降质"
+                    continue
+                return st, f"已跨源匹配 {alt_provider.display_name}", None
+            if downgraded_cands:
+                return None, downgrade_msg, downgraded_cands
 
         if decision.status == "needs_review" and decision.candidates:
             # Filter out candidates whose stream URL is unavailable/trial before bothering the user
