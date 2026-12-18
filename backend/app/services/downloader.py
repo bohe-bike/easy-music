@@ -1379,7 +1379,10 @@ class DownloadManager:
                                 lib_track.is_favorite = True
                                 pf_set.discard(lib_track.norm_key)
                                 await set_setting_value(
-                                    session, "subsonic.pending_favorite_keys", json.dumps(sorted(pf_set), ensure_ascii=False)
+                                    session,
+                                    "subsonic.pending_favorite_keys",
+                                    json.dumps(sorted(pf_set), ensure_ascii=False),
+                                    commit=False,
                                 )
 
                         rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()

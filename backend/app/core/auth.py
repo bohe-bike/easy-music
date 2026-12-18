@@ -26,13 +26,16 @@ async def get_setting_value(session: AsyncSession, key: str, default: str = "") 
     return row.value if row is not None else default
 
 
-async def set_setting_value(session: AsyncSession, key: str, value: str) -> None:
+async def set_setting_value(session: AsyncSession, key: str, value: str, *, commit: bool = True) -> None:
     row = await session.get(AppSetting, key)
     if row is None:
         session.add(AppSetting(key=key, value=value))
     else:
         row.value = value
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
 
 
 async def is_auth_enabled() -> bool:

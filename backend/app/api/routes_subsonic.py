@@ -33,7 +33,7 @@ from app.services.library import scan_music_library
 from app.services.lrclib import fetch_lrclib_lyric
 from app.services.matcher import evaluate_candidates
 from app.services.recommend import current_recommend_date, get_daily_recommendations
-from app.services.stream_fallback import resolve_cross_source_stream
+from app.services.stream_fallback import open_cross_source_upstream, resolve_cross_source_stream
 
 router = APIRouter(tags=["subsonic"])
 
@@ -406,6 +406,7 @@ def _build_catalog(
     daily_recs: Optional[list[DailyRecommendation]] = None,
     daily_local_map: Optional[dict[str, LibraryTrack]] = None,
     daily_date: str = "",
+    pending_fav_keys: Optional[set[str]] = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """Aggregate local library tracks + online daily recommendations into Subsonic ID3 catalog."""
     albums: dict[str, dict[str, Any]] = {}
@@ -475,7 +476,12 @@ def _build_catalog(
     if daily_recs:
         daily_ar_id = _artist_id("Easy Music 每日推荐")
         for r in daily_recs:
-            sdict = _rec_to_subsonic(r, local_match=local_map.get(r.norm_key), today=daily_date)
+            sdict = _rec_to_subsonic(
+                r,
+                local_match=local_map.get(r.norm_key),
+                today=daily_date,
+                pending_fav_keys=pending_fav_keys,
+            )
             daily_rec_songs.append(sdict)
             all_songs.append(sdict)
             ar_name = (sdict.get("artist") or "未知歌手").strip()
@@ -805,7 +811,7 @@ async def _stream_recommendation(rec_id: int, request: Request) -> Response:
                 if fp.exists():
                     return _stream_local_file(fp, request)
 
-    stream_res, _ = await resolve_cross_source_stream(
+    stream_res, client, upstream = await open_cross_source_upstream(
         source=rec.source,
         song_id=rec.song_id,
         title=rec.title,
@@ -813,23 +819,11 @@ async def _stream_recommendation(rec_id: int, request: Request) -> Response:
         album=rec.album,
         duration_ms=rec.duration_ms,
         quality="320k",
-        use_cache=True,
-    )
-    if not stream_res or not stream_res.url:
-        return Response(status_code=404, content="Playable stream not available")
-
-    req_headers = dict(stream_res.headers or {})
-    if "range" in request.headers:
-        req_headers["Range"] = request.headers["range"]
-
-    is_ov = (stream_res.resolved_source or rec.source) == "ytmusic"
-    client = await create_http_client(
-        overseas=is_ov,
-        url_hint=stream_res.url,
+        range_header=request.headers.get("range"),
         timeout=httpx.Timeout(15.0, read=60.0),
-        headers=req_headers,
     )
-    upstream = await client.send(client.build_request("GET", stream_res.url, headers=req_headers), stream=True)
+    if not stream_res or not stream_res.url or upstream is None or client is None:
+        return Response(status_code=404, content="Playable stream not available")
 
     _, fallback_mime = _guess_audio_mime(stream_res.audio_format)
     resp_headers = {
@@ -1152,11 +1146,11 @@ async def subsonic_dispatch(endpoint: str, request: Request):
             callback=callback,
         )
 
-    # ---------- Star / Unstar (Local favorite + Auto-download Daily Recommend on star, P1-06) ----------
+    # ---------- Star / Unstar (Local favorite + Auto-download Daily Recommend on star, P1-06, D) ----------
     if op in ("star", "unstar"):
         ids = _p_all(params, "id") + _p_all(params, "albumId") + _p_all(params, "artistId")
         is_star = op == "star"
-        enqueue_reqs: list[DownloadCreateRequest] = []
+        enqueue_items: list[tuple[str, DownloadCreateRequest]] = []
         async with AsyncSessionLocal() as session:
             pending_favs = await _load_pending_fav_keys(session)
             pending_changed = False
@@ -1179,20 +1173,20 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                             pending_favs.discard(rec.norm_key)
                             pending_changed = True
                     elif is_star:
-                        if rec.norm_key:
-                            pending_favs.add(rec.norm_key)
-                            pending_changed = True
-                        enqueue_reqs.append(
-                            DownloadCreateRequest(
-                                source=rec.source,
-                                song_id=rec.song_id,
-                                title=rec.title,
-                                artist=rec.artist,
-                                album=rec.album,
-                                album_id=rec.album_id,
-                                cover_url=rec.cover_url,
-                                duration_ms=rec.duration_ms,
-                                extra={"origin_source": rec.source, "origin_song_id": rec.song_id, "auto_favorite": True},
+                        enqueue_items.append(
+                            (
+                                rec.norm_key or "",
+                                DownloadCreateRequest(
+                                    source=rec.source,
+                                    song_id=rec.song_id,
+                                    title=rec.title,
+                                    artist=rec.artist,
+                                    album=rec.album,
+                                    album_id=rec.album_id,
+                                    cover_url=rec.cover_url,
+                                    duration_ms=rec.duration_ms,
+                                    extra={"origin_source": rec.source, "origin_song_id": rec.song_id, "auto_favorite": True},
+                                ),
                             )
                         )
                     else:
@@ -1204,11 +1198,27 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                 await _save_pending_fav_keys(session, pending_favs)
             await session.commit()
 
-        for req in enqueue_reqs:
+        # Enqueue first; ONLY persist pending_favorite_keys for items that actually enqueued (D)
+        succeeded_nks: list[str] = []
+        enqueue_err: Optional[str] = None
+        for nk, req in enqueue_items:
             try:
                 await download_manager.enqueue(req)
+                if nk:
+                    succeeded_nks.append(nk)
             except Exception as exc:
-                return _subsonic_error(0, f"Failed to enqueue download: {exc}", fmt=fmt, callback=callback)
+                enqueue_err = f"Failed to enqueue download: {exc}"
+                break
+
+        if succeeded_nks:
+            async with AsyncSessionLocal() as session:
+                pending_favs = await _load_pending_fav_keys(session)
+                pending_favs.update(succeeded_nks)
+                await _save_pending_fav_keys(session, pending_favs)
+                await session.commit()
+
+        if enqueue_err:
+            return _subsonic_error(0, enqueue_err, fmt=fmt, callback=callback)
         return _subsonic_response({}, fmt=fmt, callback=callback)
 
     # ---------- Playlists (Daily Recommend + Favorites + Recently Added) ----------
@@ -1360,11 +1370,14 @@ async def subsonic_dispatch(endpoint: str, request: Request):
     # ---------- Catalog Browsing (ID3 & Directory compatible) ----------
     tracks = await _load_online_library_tracks()
     today, daily_recs, daily_local_map = await _load_daily_recs()
+    async with AsyncSessionLocal() as session:
+        pending_favs = await _load_pending_fav_keys(session)
     artists, albums, all_songs = _build_catalog(
         tracks,
         daily_recs=daily_recs,
         daily_local_map=daily_local_map,
         daily_date=today,
+        pending_fav_keys=pending_favs,
     )
 
     if op in ("getArtists", "getIndexes"):

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import time
-from typing import Optional
+from typing import Any, Optional
 
+import httpx
+
+from app.core.network import create_http_client
 from app.models.schemas import StreamResult, TrackItem
 from app.providers.registry import registry
 from app.services.matcher import (
@@ -55,6 +58,31 @@ def clear_stream_cache() -> None:
     _stream_cache.clear()
 
 
+def _make_cache_key(
+    *,
+    source: str,
+    song_id: str,
+    quality: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_ms: int,
+    version_tag: str,
+    skip_primary: bool,
+) -> tuple:
+    return (
+        source,
+        song_id,
+        quality,
+        title.strip().lower(),
+        artist.strip().lower(),
+        album.strip().lower(),
+        int(duration_ms or 0),
+        version_tag.strip().lower(),
+        skip_primary,
+    )
+
+
 def _is_candidate_strict_match(
     cand: MatchCandidate,
     orig_version_tag: str,
@@ -92,16 +120,16 @@ async def resolve_cross_source_stream(
        the first verified full non-trial stream.
     3. If no alternative provider yields a full stream, fall back to the original stream (if any).
     """
-    cache_key = (
-        source,
-        song_id,
-        quality,
-        title.strip().lower(),
-        artist.strip().lower(),
-        album.strip().lower(),
-        int(duration_ms or 0),
-        version_tag.strip().lower(),
-        skip_primary,
+    cache_key = _make_cache_key(
+        source=source,
+        song_id=song_id,
+        quality=quality,
+        title=title,
+        artist=artist,
+        album=album,
+        duration_ms=duration_ms,
+        version_tag=version_tag,
+        skip_primary=skip_primary,
     )
     if use_cache:
         cached = _cache_get(cache_key, source)
@@ -178,3 +206,82 @@ async def resolve_cross_source_stream(
     if primary_stream and primary_stream.url and use_cache:
         _cache_set(cache_key, primary_stream, None)
     return primary_stream, None
+
+
+async def open_cross_source_upstream(
+    *,
+    source: str,
+    song_id: str,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    duration_ms: int = 0,
+    version_tag: str = "",
+    quality: str = "320k",
+    range_header: Optional[str] = None,
+    timeout: Any = None,
+) -> tuple[Optional[StreamResult], Optional[httpx.AsyncClient], Optional[httpx.Response]]:
+    """
+    Shared upstream opener for Web & OpenSubsonic streaming (E):
+    - Tries cached stream first.
+    - If upstream fails (transport error or HTTP >= 400, e.g. expired URL), removes the stale cache entry,
+      re-resolves once, and caches the newly verified working stream so subsequent Web/Range/Subsonic
+      requests reuse the fresh URL without repeating 403s!
+    """
+    eff_timeout = timeout or httpx.Timeout(15.0, read=60.0)
+    cache_key = _make_cache_key(
+        source=source,
+        song_id=song_id,
+        quality=quality,
+        title=title,
+        artist=artist,
+        album=album,
+        duration_ms=duration_ms,
+        version_tag=version_tag,
+        skip_primary=False,
+    )
+
+    async def _try_open(use_cache_flag: bool):
+        st, alt = await resolve_cross_source_stream(
+            source=source,
+            song_id=song_id,
+            title=title,
+            artist=artist,
+            album=album,
+            duration_ms=duration_ms,
+            version_tag=version_tag,
+            quality=quality,
+            use_cache=use_cache_flag,
+        )
+        if not st or not st.url:
+            return None, None, None, None
+        rh = dict(st.headers or {})
+        if range_header:
+            rh["Range"] = range_header
+        ov = (st.resolved_source or source) == "ytmusic"
+        cli = await create_http_client(
+            overseas=ov,
+            url_hint=st.url,
+            timeout=eff_timeout,
+            headers=rh,
+        )
+        try:
+            up = await cli.send(cli.build_request("GET", st.url, headers=rh), stream=True)
+            return st, alt, cli, up
+        except Exception:
+            await cli.aclose()
+            return st, alt, None, None
+
+    stream_res, alt_track, client, upstream = await _try_open(use_cache_flag=True)
+    if upstream is None or upstream.status_code >= 400:
+        if upstream is not None:
+            await upstream.aclose()
+        if client is not None:
+            await client.aclose()
+        # Evict stale cached entry and re-resolve fresh URL once (E)
+        _stream_cache.pop(cache_key, None)
+        stream_res, alt_track, client, upstream = await _try_open(use_cache_flag=False)
+        if stream_res and stream_res.url and upstream is not None and upstream.status_code < 400:
+            _cache_set(cache_key, stream_res, alt_track)
+
+    return stream_res, client, upstream

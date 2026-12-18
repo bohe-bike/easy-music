@@ -597,14 +597,19 @@ async def _promote_rated_staging_tracks(
     return promoted, ok, any_error
 
 
-def _cleanup_old_staging_dirs(staging_root: Path, keep_date: str) -> int:
+def _cleanup_old_staging_dirs(
+    staging_root: Path,
+    keep_date: str,
+    exclude_paths: Optional[set[str]] = None,
+) -> int:
     """
-    Safely move ONLY manifest-tracked files from previous Easy Music batches into recoverable `.trash/` (P0-01).
-    NEVER deletes unmanaged directories, root files, or unknown files!
+    Safely move ONLY manifest-tracked files from previous Easy Music batches into recoverable `.trash/` (P0-01, B).
+    NEVER deletes unmanaged directories, root files, unknown files, or paths still referenced by the active playlist!
     """
     removed = 0
     if not staging_root.exists() or not (staging_root / STAGING_MARKER_FILE).exists():
         return 0
+    excluded = {p.replace("\\", "/").lower() for p in (exclude_paths or set())}
     trash_root = staging_root / STAGING_TRASH_DIR
     for child in list(staging_root.iterdir()):
         if child.name in (keep_date, STAGING_TRASH_DIR, STAGING_MARKER_FILE):
@@ -617,22 +622,33 @@ def _cleanup_old_staging_dirs(staging_root: Path, keep_date: str) -> int:
             continue
         entries = manifest.get("entries") or {}
         batch_trash = trash_root / child.name
+        remaining_entries: dict[str, Any] = {}
         try:
             for fname, entry in list(entries.items()):
                 tracked_files = list(entry.get("files") or [fname]) if isinstance(entry, dict) else [fname]
+                still_kept = False
                 for rel_name in tracked_files:
                     src = child / rel_name
+                    norm_src = src.resolve().as_posix().lower() if src.exists() else src.as_posix().lower()
+                    rel_suffix = f"/{staging_root.name}/{child.name}/{rel_name}".lower()
+                    if any(ex == norm_src or ex.endswith(rel_suffix) for ex in excluded):
+                        still_kept = True
+                        continue
                     if src.exists() and src.is_file():
                         batch_trash.mkdir(parents=True, exist_ok=True)
                         dst = _non_colliding_path(batch_trash / src.name)
                         shutil.move(str(src), str(dst))
                         if src.suffix.lower() in _AUDIO_EXTS:
                             removed += 1
-            # Remove manifest only if all managed entries were moved; remove dir ONLY if completely empty (preserves stranger files!)
-            mf = child / BATCH_MANIFEST_FILE
-            mf.unlink(missing_ok=True)
-            if not any(child.iterdir()):
-                child.rmdir()
+                if still_kept:
+                    remaining_entries[fname] = entry
+            if remaining_entries:
+                _save_batch_manifest(child, manifest.get("batch_date", child.name), remaining_entries)
+            else:
+                mf = child / BATCH_MANIFEST_FILE
+                mf.unlink(missing_ok=True)
+                if not any(child.iterdir()):
+                    child.rmdir()
         except Exception:
             continue
     return removed
@@ -645,8 +661,10 @@ async def _update_plex_playlist(
     rating_keys: list[str],
 ) -> tuple[bool, str]:
     """
-    Create and verify a NEW Plex playlist BEFORE deleting only our previously managed playlist ID (P0-02).
-    Never deletes user-created unmanaged playlists with the same name!
+    Create and verify a NEW Plex playlist BEFORE deleting only our previously managed playlist ID (P0-02, A).
+    - Records ALL pre-existing playlist IDs before POST so an existing user playlist can NEVER be mistaken
+      for the newly created playlist even when POST returns an empty body!
+    - Never deletes user-created unmanaged playlists with the same name!
     """
     if not rating_keys or not machine_id:
         return False, cfg.playlist_name
@@ -658,21 +676,22 @@ async def _update_plex_playlist(
     if managed_srv_id and managed_srv_id != machine_id:
         managed_pl_id = ""
 
-    # Inspect existing playlists without deleting anything yet
+    # Snapshot ALL pre-existing playlist IDs BEFORE creation (A)
     pl_data = await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
     existing_pls = pl_data.get("MediaContainer", {}).get("Metadata", []) or []
+    pre_existing_ids = {str(pl.get("ratingKey") or "").strip() for pl in existing_pls if pl.get("ratingKey")}
 
-    old_managed_exists = any(str(pl.get("ratingKey") or "") == managed_pl_id for pl in existing_pls) if managed_pl_id else False
+    old_managed_exists = bool(managed_pl_id and managed_pl_id in pre_existing_ids)
     unmanaged_same_name = [
         pl for pl in existing_pls
         if (pl.get("title") or "").strip() == cfg.playlist_name
-        and str(pl.get("ratingKey") or "") != managed_pl_id
+        and str(pl.get("ratingKey") or "").strip() != managed_pl_id
     ]
 
     # If user already has an unmanaged playlist with the same title, write to a non-colliding managed title
     target_title = f"{cfg.playlist_name} (Easy Music)" if unmanaged_same_name else cfg.playlist_name
 
-    # Step 1: Create NEW playlist FIRST and verify success before touching old managed playlist!
+    # Step 1: Create NEW playlist FIRST and verify ownership strictly against pre_existing_ids!
     uri = f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/{','.join(rating_keys)}"
     resp = await client.post(
         f"{cfg.url}/playlists",
@@ -689,24 +708,38 @@ async def _update_plex_playlist(
     new_pl_id = ""
     try:
         created_data = resp.json()
-        meta_list = created_data.get("MediaContainer", {}).get("Metadata", []) or []
+        meta_list = (created_data or {}).get("MediaContainer", {}).get("Metadata", []) or []
         if meta_list:
-            new_pl_id = str(meta_list[0].get("ratingKey") or "").strip()
+            cand_id = str(meta_list[0].get("ratingKey") or "").strip()
+            if cand_id and cand_id not in pre_existing_ids:
+                new_pl_id = cand_id
     except Exception:
         new_pl_id = ""
 
     if not new_pl_id:
-        # Fallback verification lookup if server omitted JSON body
+        # Fallback lookup when POST returned empty body: ONLY accept a UNIQUE brand-new ID not in pre_existing_ids (A)
         pl_after = await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
         after_pls = pl_after.get("MediaContainer", {}).get("Metadata", []) or []
+        brand_new = []
         for pl in after_pls:
             rk = str(pl.get("ratingKey") or "").strip()
-            if (pl.get("title") or "").strip() == target_title and rk and rk != managed_pl_id:
-                new_pl_id = rk
-                break
+            if not rk or rk in pre_existing_ids:
+                continue
+            if (pl.get("title") or "").strip() != target_title:
+                continue
+            lc = pl.get("leafCount")
+            if lc is not None:
+                try:
+                    if int(lc) != len(rating_keys):
+                        continue
+                except Exception:
+                    pass
+            brand_new.append(rk)
+        if len(brand_new) == 1:
+            new_pl_id = brand_new[0]
 
-    if not new_pl_id:
-        raise RuntimeError("新建 Plex 歌单后未能确认新歌单 ID，已保留旧歌单")
+    if not new_pl_id or new_pl_id in pre_existing_ids:
+        raise RuntimeError("新建 Plex 歌单后无法唯一确认新歌单归属，已停止替换并保留原有歌单")
 
     # Step 2: Persist new managed playlist ID & server ID BEFORE deleting the old managed playlist
     async with AsyncSessionLocal() as session:
@@ -904,9 +937,10 @@ async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 4
                     headers=_plex_headers(cfg.token),
                 )
 
-                expected_suffixes = [f"{batch_date}/{fp.name}".lower() for fp in ready_files]
-                expected_names = [fp.name.lower() for fp in ready_files]
+                # Match STRICTLY by /{staging_subdir}/{batch_date}/{filename} — never fall back to bare filename (B)
+                expected_full_suffixes = [f"/{cfg.staging_subdir}/{batch_date}/{fp.name}".lower() for fp in ready_files]
                 matched_keys: list[str] = []
+                matched_plex_paths: set[str] = set()
 
                 poll_interval = 3.0 if scan_wait_seconds >= 6 else 0.2
                 deadline = asyncio.get_event_loop().time() + max(1, scan_wait_seconds)
@@ -916,25 +950,25 @@ async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 4
                 while True:
                     await asyncio.sleep(poll_interval)
                     plex_tracks = await _fetch_section_tracks(client, cfg)
-                    by_suffix: dict[str, str] = {}
-                    by_name: dict[str, str] = {}
+                    by_managed_suffix: dict[str, tuple[str, str]] = {}
                     for m in plex_tracks:
                         rk = str(m.get("ratingKey") or "")
                         if not rk:
                             continue
                         for raw_fp in _extract_track_filepaths(m):
                             norm = raw_fp.replace("\\", "/").lower()
-                            parts = norm.split("/")
-                            if len(parts) >= 2:
-                                by_suffix[f"{parts[-2]}/{parts[-1]}"] = rk
-                            if parts:
-                                by_name[parts[-1]] = rk
+                            parts = [p for p in norm.split("/") if p]
+                            if len(parts) >= 3:
+                                managed_key = f"/{parts[-3]}/{parts[-2]}/{parts[-1]}"
+                                by_managed_suffix[managed_key] = (rk, norm)
 
                     matched_keys = []
-                    for suf, nm in zip(expected_suffixes, expected_names):
-                        rk = by_suffix.get(suf) or by_name.get(nm)
-                        if rk:
-                            matched_keys.append(rk)
+                    matched_plex_paths = set()
+                    for full_suf in expected_full_suffixes:
+                        hit = by_managed_suffix.get(full_suf)
+                        if hit:
+                            matched_keys.append(hit[0])
+                            matched_plex_paths.add(hit[1])
 
                     matched_in_plex = len(matched_keys)
                     _sync_state.message = f"等待 Plex 扫描入库 ({matched_in_plex}/{len(ready_files)})..."
@@ -952,14 +986,20 @@ async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 4
                         break
 
                 if not matched_keys:
-                    raise RuntimeError("Plex 未扫描到今日推荐新音频，已中止歌单更新与旧文件清理")
+                    raise RuntimeError("Plex 未扫描到今日批次路径下的新音频，已保留旧歌单并跳过清理")
 
-                # 6. Safely create/verify new managed Plex playlist BEFORE removing old managed playlist (P0-02)
+                if matched_in_plex < len(ready_files):
+                    missing_cnt = len(ready_files) - matched_in_plex
+                    raise RuntimeError(
+                        f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {missing_cnt} 首），已保留旧歌单并跳过清理"
+                    )
+
+                # 6. Safely create/verify new managed Plex playlist BEFORE removing old managed playlist (P0-02, A)
                 _sync_state.stage = "updating_playlist"
                 _sync_state.message = f"正在更新 Plex 歌单「{cfg.playlist_name}」..."
                 playlist_updated, effective_playlist_name = await _update_plex_playlist(client, cfg, machine_id, matched_keys)
 
-                # 7. Cleanup old managed batches ONLY AFTER promotion succeeded AND playlist update succeeded (P0-01)
+                # 7. Cleanup old managed batches ONLY AFTER promotion succeeded AND playlist update succeeded (P0-01, B)
                 cleanup_skipped_reason = ""
                 if cfg.auto_cleanup:
                     if not promote_ok:
@@ -969,7 +1009,9 @@ async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 4
                     else:
                         _sync_state.stage = "cleaning"
                         _sync_state.message = "正在将往期未收藏的受管临时文件移入可恢复区..."
-                        cleaned = _cleanup_old_staging_dirs(staging_root, keep_date=batch_date)
+                        cleaned = _cleanup_old_staging_dirs(
+                            staging_root, keep_date=batch_date, exclude_paths=matched_plex_paths
+                        )
 
                 summary_msg = (
                     f"同步完成：歌单「{effective_playlist_name}」已入列 {matched_in_plex}/{len(recs)} 首"
