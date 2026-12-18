@@ -7,11 +7,13 @@ import os
 import shutil
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 from app.core.auth import get_setting_value
@@ -20,7 +22,7 @@ from app.core.database import AsyncSessionLocal
 from app.core.events import event_bus
 from app.core.locks import reserve_target_path
 from app.core.network import create_http_client
-from app.models.db_models import DownloadTask, LibraryTrack
+from app.models.db_models import DownloadTask, LibraryTrack, PendingFavorite
 from app.models.schemas import DownloadCreateRequest
 from app.providers.registry import registry
 from app.services.library import register_downloaded_file
@@ -47,6 +49,33 @@ def get_favorite_lock(norm_key: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _favorite_locks[k] = lock
     return lock
+
+
+async def add_pending_favorite(session, norm_key: str) -> None:
+    """Atomically insert a single per-track pending favorite row (conflict-free across concurrent tracks)."""
+    nk = (norm_key or "").strip()
+    if not nk:
+        return
+    await session.execute(
+        sqlite_insert(PendingFavorite)
+        .values(norm_key=nk, created_at=datetime.utcnow())
+        .on_conflict_do_nothing(index_elements=["norm_key"])
+    )
+
+
+async def remove_pending_favorite(session, norm_key: str) -> bool:
+    """Atomically remove a single per-track pending favorite row; returns True if a row existed."""
+    nk = (norm_key or "").strip()
+    if not nk:
+        return False
+    res = await session.execute(delete(PendingFavorite).where(PendingFavorite.norm_key == nk))
+    return (res.rowcount or 0) > 0
+
+
+async def load_pending_favorite_keys(session) -> set[str]:
+    """Load all currently pending favorite norm_keys from the per-track table."""
+    rows = (await session.execute(select(PendingFavorite.norm_key))).scalars().all()
+    return {str(k) for k in rows if k}
 
 
 def _parse_bitrate_kbps(bitrate_str: str) -> int:
@@ -1380,24 +1409,10 @@ class DownloadManager:
                                 origin_song_id=task.resolved_song_id or task.song_id,
                                 session=session,
                             )
-                            # Apply pending Subsonic star intent serialized with star/unstar via get_favorite_lock (P1)
+                            # Consume per-track pending Subsonic star intent atomically inside the SAME DB transaction (P1)
                             if lib_track and lib_track.norm_key:
-                                from app.core.auth import set_setting_value
-
-                                raw_pf = await get_setting_value(session, "subsonic.pending_favorite_keys", "[]")
-                                try:
-                                    pf_set = set(json.loads(raw_pf or "[]"))
-                                except Exception:
-                                    pf_set = set()
-                                if lib_track.norm_key in pf_set:
+                                if await remove_pending_favorite(session, lib_track.norm_key):
                                     lib_track.is_favorite = True
-                                    pf_set.discard(lib_track.norm_key)
-                                    await set_setting_value(
-                                        session,
-                                        "subsonic.pending_favorite_keys",
-                                        json.dumps(sorted(pf_set), ensure_ascii=False),
-                                        commit=False,
-                                    )
 
                             rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
                             task.file_path = rel_path

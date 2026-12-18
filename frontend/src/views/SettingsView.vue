@@ -650,12 +650,63 @@
         style="background: var(--bg-app); border: 1px solid var(--border-subtle)"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span :style="{ color: plexStatus.error ? 'var(--danger)' : 'var(--text-primary)' }">
+          <span
+            :style="{
+              color:
+                plexStatus.stage === 'partial'
+                  ? 'var(--amber)'
+                  : plexStatus.error
+                  ? 'var(--danger)'
+                  : 'var(--text-primary)',
+            }"
+          >
             {{ plexStatus.message || (plexServerName ? `已连接：${plexServerName}` : "") }}
           </span>
           <span v-if="plexStatus.last_sync_at" class="text-[11px]" style="color: var(--text-muted)">
             最近同步：{{ plexStatus.last_sync_at }}
           </span>
+        </div>
+        <div
+          v-if="!plexStatus.running && plexStatus.last_result && plexStatus.last_result.total > 0"
+          class="flex flex-wrap gap-2 text-[11px]"
+          style="color: var(--text-secondary)"
+        >
+          <span class="px-2 py-0.5 rounded-md" style="background: var(--bg-panel)">
+            准备：{{ plexStatus.last_result.prepared ?? 0 }}/{{ plexStatus.last_result.total }}
+          </span>
+          <span class="px-2 py-0.5 rounded-md" style="background: var(--bg-panel)">
+            Plex 扫描：{{ plexStatus.last_result.matched_in_plex ?? 0 }}
+          </span>
+          <span class="px-2 py-0.5 rounded-md" style="background: var(--bg-panel)">
+            歌单已验证入列：{{ plexStatus.last_result.verified_in_playlist ?? 0 }}
+          </span>
+        </div>
+        <div
+          v-if="!plexStatus.running && plexStatus.last_result?.partial_prepare_blocked"
+          class="p-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2"
+          style="background: var(--amber-soft); color: var(--amber)"
+        >
+          <div class="space-y-0.5 text-[11px]">
+            <div class="font-medium">
+              准备不完整：已准备 {{ plexStatus.last_result.prepared }}/{{ plexStatus.last_result.total }} 首，缺失
+              {{ Math.max(0, (plexStatus.last_result.total || 0) - (plexStatus.last_result.prepared || 0)) }} 首
+            </div>
+            <div style="opacity: 0.9">
+              {{
+                plexForm.auto_cleanup
+                  ? "仅发布已准备好的歌曲会替换旧歌单，并在成功后清理往期未收藏的旧批次文件（定时同步仍保持默认完整保护）。"
+                  : "仅发布已准备好的歌曲会替换旧歌单，当前已关闭自动清理，往期批次文件将保留（定时同步仍保持默认完整保护）。"
+              }}
+            </div>
+          </div>
+          <button
+            type="button"
+            @click="triggerPlexSync(true)"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium shrink-0"
+            style="background: var(--bg-panel); color: var(--amber); border: 1px solid currentColor"
+          >
+            仅发布已准备好的歌曲
+          </button>
         </div>
         <div v-if="plexStatus.running && plexStatus.total > 0" class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--bg-panel)">
           <div
@@ -673,7 +724,7 @@
           <button type="button" @click="savePlexConfig" class="btn-ghost px-3.5 py-2 text-xs">保存 Plex 配置</button>
           <button
             type="button"
-            @click="triggerPlexSync"
+            @click="triggerPlexSync(false)"
             :disabled="plexStatus.running"
             class="btn-primary px-4 py-2 text-xs"
           >
@@ -798,6 +849,7 @@ const plexStatus = reactive({
   total: 0,
   message: "",
   last_sync_at: "",
+  last_result: {} as Record<string, any>,
   error: "",
 });
 let plexPollTimer: number | undefined;
@@ -1032,7 +1084,9 @@ function startPlexPolling() {
       if (!st.running) {
         clearInterval(plexPollTimer);
         plexPollTimer = undefined;
-        if (st.error) {
+        if (st.stage === "partial") {
+          app.notify(st.message || `Plex 同步部分成功：${st.error}`, "info");
+        } else if (st.error) {
           app.notify(`Plex 同步失败：${st.error}`, "error");
         } else if (st.message) {
           app.notify(st.message, "success");
@@ -1095,16 +1149,20 @@ async function savePlexConfig(): Promise<boolean> {
   }
 }
 
-async function triggerPlexSync() {
+async function triggerPlexSync(allowPartial = false) {
   try {
     // Abort sync immediately if saving draft config fails (P0-01)
     const saved = await savePlexConfig();
     if (!saved) return;
-    const res = await api.post("/api/plex/sync");
+    const qs = allowPartial ? "?allow_partial=true" : "";
+    const res = await api.post(`/api/plex/sync${qs}`);
     if (res.status) Object.assign(plexStatus, res.status);
     plexStatus.running = true;
     startPlexPolling();
-    app.notify("已开始后台同步今日推荐到 Plex", "info");
+    app.notify(
+      allowPartial ? "已开始仅发布已准备好的歌曲到 Plex" : "已开始后台同步今日推荐到 Plex",
+      "info"
+    );
   } catch (e: any) {
     app.notify(e?.message || "启动同步失败", "error");
   }

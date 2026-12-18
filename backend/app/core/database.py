@@ -13,7 +13,7 @@ DATABASE_URL = f"sqlite+aiosqlite:///{DB_PATH.as_posix()}"
 engine = create_async_engine(
     DATABASE_URL,
     echo=False,
-    connect_args={"check_same_thread": False},
+    connect_args={"check_same_thread": False, "timeout": 30},
 )
 
 AsyncSessionLocal = async_sessionmaker(
@@ -121,6 +121,9 @@ async def init_db() -> None:
                     {"k": canon_key, "tid": tid},
                 )
 
+        await conn.execute(text("PRAGMA journal_mode=WAL"))
+        await conn.execute(text("PRAGMA busy_timeout=30000"))
+
         await conn.execute(
             text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_download_idem "
@@ -128,6 +131,36 @@ async def init_db() -> None:
                 "WHERE status IN ('waiting', 'downloading', 'tagging', 'paused') AND idempotency_key != ''"
             )
         )
+
+        # Migrate legacy JSON app_settings("subsonic.pending_favorite_keys") into per-track pending_favorites rows
+        legacy_row = (
+            await conn.execute(
+                text("SELECT value FROM app_settings WHERE key = 'subsonic.pending_favorite_keys'")
+            )
+        ).fetchone()
+        if legacy_row and legacy_row[0]:
+            import json
+            from datetime import datetime
+
+            try:
+                vals = json.loads(legacy_row[0])
+            except Exception:
+                vals = []
+            if isinstance(vals, list):
+                now_str = datetime.utcnow().isoformat(sep=" ")
+                for v in vals:
+                    nk = str(v or "").strip()
+                    if nk:
+                        await conn.execute(
+                            text(
+                                "INSERT OR IGNORE INTO pending_favorites (norm_key, created_at) "
+                                "VALUES (:nk, :ts)"
+                            ),
+                            {"nk": nk, "ts": now_str},
+                        )
+            await conn.execute(
+                text("DELETE FROM app_settings WHERE key = 'subsonic.pending_favorite_keys'")
+            )
 
 
 async def get_db():

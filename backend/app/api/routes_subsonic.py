@@ -170,20 +170,10 @@ def _subsonic_error(code: int, message: str, fmt: str = "xml", callback: str = "
 
 
 # -------------------- Subsonic Auth & Parameter Parsing --------------------
-PENDING_FAV_KEY = "subsonic.pending_favorite_keys"
-
-
 async def _load_pending_fav_keys(session) -> set[str]:
-    raw = await get_setting_value(session, PENDING_FAV_KEY, "[]")
-    try:
-        vals = json.loads(raw or "[]")
-        return {str(v) for v in vals if v} if isinstance(vals, list) else set()
-    except Exception:
-        return set()
+    from app.services.downloader import load_pending_favorite_keys
 
-
-async def _save_pending_fav_keys(session, keys: set[str]) -> None:
-    await set_setting_value(session, PENDING_FAV_KEY, json.dumps(sorted(keys), ensure_ascii=False))
+    return await load_pending_favorite_keys(session)
 
 
 async def _find_local_track_for_rec(session, rec: DailyRecommendation) -> Optional[LibraryTrack]:
@@ -1146,61 +1136,69 @@ async def subsonic_dispatch(endpoint: str, request: Request):
             callback=callback,
         )
 
-    # ---------- Star / Unstar (Local favorite + Auto-download Daily Recommend on star, P1-06, D) ----------
+    # ---------- Star / Unstar (Local favorite + Auto-download Daily Recommend on star, P1-06, D, per-row PK) ----------
     if op in ("star", "unstar"):
         ids = _p_all(params, "id") + _p_all(params, "albumId") + _p_all(params, "artistId")
         is_star = op == "star"
-        from app.services.downloader import get_favorite_lock
+        from app.services.downloader import (
+            add_pending_favorite,
+            get_favorite_lock,
+            remove_pending_favorite,
+        )
+        from app.services.matcher import build_norm_key
 
-        enqueue_items: list[tuple[str, DownloadCreateRequest]] = []
-        unstar_rec_keys: list[str] = []
-        async with AsyncSessionLocal() as session:
-            pending_favs = await _load_pending_fav_keys(session)
-            pending_changed = False
-            for item_id in ids:
-                if item_id.startswith("tr-"):
-                    tid = _safe_int(item_id[3:], -1)
+        tr_ids: list[int] = []
+        rec_ids: list[int] = []
+        for item_id in ids:
+            if item_id.startswith("tr-"):
+                tid = _safe_int(item_id[3:], -1)
+                if tid > 0:
+                    tr_ids.append(tid)
+            elif item_id.startswith("rec-"):
+                rid = _safe_int(item_id[4:], -1)
+                if rid > 0:
+                    rec_ids.append(rid)
+
+        # 1. Direct local library tracks
+        if tr_ids:
+            async with AsyncSessionLocal() as session:
+                for tid in tr_ids:
                     tr = await session.get(LibraryTrack, tid)
                     if tr:
                         tr.is_favorite = is_star
-                elif item_id.startswith("rec-"):
-                    rid = _safe_int(item_id[4:], -1)
-                    rec = await session.get(DailyRecommendation, rid)
-                    if not rec:
-                        continue
-                    local_match = await _find_local_track_for_rec(session, rec)
-                    if local_match:
-                        # Already in local library: toggle favorite ONLY, never trigger duplicate download!
-                        local_match.is_favorite = is_star
-                        if rec.norm_key and rec.norm_key in pending_favs:
-                            pending_favs.discard(rec.norm_key)
-                            pending_changed = True
-                    elif is_star:
-                        enqueue_items.append(
-                            (
-                                rec.norm_key or "",
-                                DownloadCreateRequest(
-                                    source=rec.source,
-                                    song_id=rec.song_id,
-                                    title=rec.title,
-                                    artist=rec.artist,
-                                    album=rec.album,
-                                    album_id=rec.album_id,
-                                    cover_url=rec.cover_url,
-                                    duration_ms=rec.duration_ms,
-                                    extra={"origin_source": rec.source, "origin_song_id": rec.song_id, "auto_favorite": True},
-                                ),
-                            )
-                        )
-                    else:
-                        if rec.norm_key:
-                            unstar_rec_keys.append(rec.norm_key)
-            if pending_changed:
-                await _save_pending_fav_keys(session, pending_favs)
-            await session.commit()
+                        if tr.norm_key:
+                            await remove_pending_favorite(session, tr.norm_key)
+                await session.commit()
 
-        # Serialized unstar on recommendations so mid-download unstar never races with completion
-        for nk in unstar_rec_keys:
+        # 2. Daily recommendations: per-track lock + per-row PendingFavorite PK (zero cross-track lost updates)
+        enqueue_err: Optional[str] = None
+        for rid in rec_ids:
+            async with AsyncSessionLocal() as session:
+                rec = await session.get(DailyRecommendation, rid)
+            if not rec:
+                continue
+
+            nk = (rec.norm_key or "").strip() or build_norm_key(rec.title, rec.artist, "")
+
+            if not is_star:
+                async with get_favorite_lock(nk):
+                    async with AsyncSessionLocal() as session:
+                        existing_lt = (
+                            await session.execute(
+                                select(LibraryTrack).where(
+                                    LibraryTrack.norm_key == nk,
+                                    LibraryTrack.is_offline == False,  # noqa: E712
+                                )
+                            )
+                        ).scalars().first()
+                        if existing_lt:
+                            existing_lt.is_favorite = False
+                        await remove_pending_favorite(session, nk)
+                        await session.commit()
+                continue
+
+            # Star on recommendation: check if already in local library first under per-track lock
+            already_local = False
             async with get_favorite_lock(nk):
                 async with AsyncSessionLocal() as session:
                     existing_lt = (
@@ -1212,43 +1210,48 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                         )
                     ).scalars().first()
                     if existing_lt:
-                        existing_lt.is_favorite = False
-                    pending_favs = await _load_pending_fav_keys(session)
-                    if nk in pending_favs:
-                        pending_favs.discard(nk)
-                        await _save_pending_fav_keys(session, pending_favs)
-                    await session.commit()
+                        existing_lt.is_favorite = True
+                        await remove_pending_favorite(session, nk)
+                        await session.commit()
+                        already_local = True
+            if already_local:
+                continue
 
-        # Enqueue first; then under per-track favorite lock re-check whether download ALREADY completed! (P1)
-        enqueue_err: Optional[str] = None
-        for nk, req in enqueue_items:
+            # Enqueue outside per-track lock so fast download completion cannot deadlock
+            req = DownloadCreateRequest(
+                source=rec.source,
+                song_id=rec.song_id,
+                title=rec.title,
+                artist=rec.artist,
+                album=rec.album,
+                album_id=rec.album_id,
+                cover_url=rec.cover_url,
+                duration_ms=rec.duration_ms,
+                extra={"origin_source": rec.source, "origin_song_id": rec.song_id, "auto_favorite": True},
+            )
             try:
                 await download_manager.enqueue(req)
             except Exception as exc:
                 enqueue_err = f"Failed to enqueue download: {exc}"
                 break
 
-            if nk:
-                async with get_favorite_lock(nk):
-                    async with AsyncSessionLocal() as session:
-                        existing_lt = (
-                            await session.execute(
-                                select(LibraryTrack).where(
-                                    LibraryTrack.norm_key == nk,
-                                    LibraryTrack.is_offline == False,  # noqa: E712
-                                )
+            # Under per-track lock, re-check if download ALREADY completed during enqueue, else insert single row
+            async with get_favorite_lock(nk):
+                async with AsyncSessionLocal() as session:
+                    existing_lt = (
+                        await session.execute(
+                            select(LibraryTrack).where(
+                                LibraryTrack.norm_key == nk,
+                                LibraryTrack.is_offline == False,  # noqa: E712
                             )
-                        ).scalars().first()
-                        pending_favs = await _load_pending_fav_keys(session)
-                        if existing_lt:
-                            existing_lt.is_favorite = True
-                            if nk in pending_favs:
-                                pending_favs.discard(nk)
-                                await _save_pending_fav_keys(session, pending_favs)
-                        else:
-                            pending_favs.add(nk)
-                            await _save_pending_fav_keys(session, pending_favs)
-                        await session.commit()
+                        )
+                    ).scalars().first()
+                    if existing_lt:
+                        existing_lt.is_favorite = True
+                        await remove_pending_favorite(session, nk)
+                    else:
+                        await add_pending_favorite(session, nk)
+                    await session.commit()
 
         if enqueue_err:
             return _subsonic_error(0, enqueue_err, fmt=fmt, callback=callback)

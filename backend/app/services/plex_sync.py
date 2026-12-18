@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -654,28 +655,176 @@ def _cleanup_old_staging_dirs(
     return removed
 
 
+async def _load_pending_delete_playlists(session) -> list[dict[str, str]]:
+    raw = await get_setting_value(session, "plex.pending_delete_playlists_json", "[]")
+    try:
+        items = json.loads(raw or "[]")
+    except Exception:
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    if isinstance(items, list):
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get("id") or "").strip()
+            sid = str(it.get("server_id") or "").strip()
+            bdate = str(it.get("batch_date") or "").strip()
+            if pid and sid and (sid, pid) not in seen:
+                seen.add((sid, pid))
+                result.append({"id": pid, "server_id": sid, "batch_date": bdate})
+    return result
+
+
+async def _save_pending_delete_playlists(session, items: list[dict[str, str]], commit: bool = True) -> None:
+    await set_setting_value(
+        session,
+        "plex.pending_delete_playlists_json",
+        json.dumps(items, ensure_ascii=False),
+        commit=commit,
+    )
+
+
+async def _verify_plex_playlist_items(
+    client: httpx.AsyncClient,
+    cfg: PlexSyncConfig,
+    pl_id: str,
+    expected_keys: list[str],
+    max_attempts: int = 4,
+) -> tuple[bool, int, str]:
+    """Read back playlist items from Plex and strictly verify track IDs, count, and order."""
+    delays = [0.0, 0.15, 0.3, 0.5]
+    last_count = 0
+    last_err = "回读歌单曲目失败"
+    for attempt in range(max(1, max_attempts)):
+        if attempt > 0:
+            await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
+        try:
+            resp = await client.get(
+                f"{cfg.url}/playlists/{pl_id}/items",
+                headers=_plex_headers(cfg.token),
+            )
+        except Exception as exc:
+            last_err = f"请求歌单曲目异常：{exc}"
+            continue
+
+        status_code = getattr(resp, "status_code", 200)
+        if status_code != 200:
+            last_err = f"回读歌单曲目返回 HTTP {status_code}"
+            continue
+
+        try:
+            data = resp.json()
+        except Exception:
+            last_err = "回读歌单曲目响应不是有效 JSON"
+            continue
+
+        meta = (data or {}).get("MediaContainer", {}).get("Metadata", []) or []
+        actual_keys = [
+            str(m.get("ratingKey") or "").strip()
+            for m in meta
+            if isinstance(m, dict) and str(m.get("ratingKey") or "").strip()
+        ]
+        last_count = len(actual_keys)
+        if actual_keys == expected_keys:
+            return True, last_count, ""
+        if len(actual_keys) != len(expected_keys):
+            last_err = f"曲目数量不一致（期望 {len(expected_keys)} 首，回读 {len(actual_keys)} 首）"
+        else:
+            last_err = "曲目 ID 或顺序不一致"
+
+    return False, last_count, last_err
+
+
+async def _delete_and_confirm_plex_playlist(
+    client: httpx.AsyncClient,
+    cfg: PlexSyncConfig,
+    pl_id: str,
+) -> tuple[bool, str]:
+    """Delete a managed Plex playlist and verify HTTP response + disappearance from GET /playlists."""
+    try:
+        resp = await client.delete(
+            f"{cfg.url}/playlists/{pl_id}",
+            headers=_plex_headers(cfg.token),
+        )
+    except Exception as exc:
+        return False, f"删除请求异常：{exc}"
+
+    status_code = getattr(resp, "status_code", 200)
+    if status_code == 404:
+        return True, ""
+    if status_code >= 400:
+        return False, f"DELETE 返回 HTTP {status_code}"
+
+    # Confirm the playlist is actually gone from Plex
+    for check_idx in range(2):
+        if check_idx > 0:
+            await asyncio.sleep(0.15)
+        try:
+            pl_after = await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
+            after_pls = pl_after.get("MediaContainer", {}).get("Metadata", []) or []
+            remaining_ids = {str(pl.get("ratingKey") or "").strip() for pl in after_pls if pl.get("ratingKey")}
+            if pl_id not in remaining_ids:
+                return True, ""
+        except Exception as exc:
+            return False, f"删除后复核歌单列表异常：{exc}"
+
+    return False, f"DELETE 返回 HTTP {status_code} 但歌单 #{pl_id} 仍存在于 Plex"
+
+
+async def _try_cleanup_temp_playlist(client: httpx.AsyncClient, cfg: PlexSyncConfig, pl_id: str) -> None:
+    if not pl_id:
+        return
+    try:
+        await client.delete(f"{cfg.url}/playlists/{pl_id}", headers=_plex_headers(cfg.token))
+    except Exception:
+        pass
+
+
 async def _update_plex_playlist(
     client: httpx.AsyncClient,
     cfg: PlexSyncConfig,
     machine_id: str,
     rating_keys: list[str],
-) -> tuple[bool, str]:
+    batch_date: str = "",
+) -> dict[str, Any]:
     """
-    Create and verify a NEW Plex playlist BEFORE deleting only our previously managed playlist ID (P0-02, A).
-    - Records ALL pre-existing playlist IDs before POST so an existing user playlist can NEVER be mistaken
-      for the newly created playlist even when POST returns an empty body!
-    - Never deletes user-created unmanaged playlists with the same name!
+    Create and verify a NEW Plex playlist BEFORE deleting only our previously managed playlist ID (P0, P1):
+    1. Reuses an already-verified managed playlist when retrying a partial sync for the same batch & tracks
+       so retries only complete pending deletions/cleanup without creating duplicate playlists.
+    2. Creates new playlists under a unique per-sync temporary title (`{target} [EM-{nonce}]`) so delayed
+       visibility + concurrent user playlists with the same title/count can NEVER be misclaimed.
+    3. Strictly reads back `GET /playlists/{id}/items` to verify exact track IDs, count, and order BEFORE
+       renaming to `target_title` or touching the old managed playlist.
+    4. Checks DELETE HTTP status + confirms removal; failed deletions are queued in
+       `plex.pending_delete_playlists_json` and signal the caller to skip old-batch cleanup.
     """
     if not rating_keys or not machine_id:
-        return False, cfg.playlist_name
+        return {
+            "playlist_updated": False,
+            "playlist_id": "",
+            "playlist_name": cfg.playlist_name,
+            "verified_in_playlist": 0,
+            "reused_playlist": False,
+            "old_playlist_deleted": True,
+            "pending_delete_ids": [],
+            "delete_error": "",
+        }
 
     async with AsyncSessionLocal() as session:
         managed_pl_id = (await get_setting_value(session, "plex.managed_playlist_id", "")).strip()
         managed_srv_id = (await get_setting_value(session, "plex.managed_server_id", "")).strip()
         verified_proof = (await get_setting_value(session, "plex.managed_playlist_verified_v2", "")).strip()
+        managed_batch_date = (await get_setting_value(session, "plex.managed_playlist_batch_date", "")).strip()
+        managed_keys_raw = await get_setting_value(session, "plex.managed_playlist_keys_json", "[]")
+        pending_deletes = await _load_pending_delete_playlists(session)
+
+    try:
+        managed_keys = [str(k) for k in json.loads(managed_keys_raw or "[]")]
+    except Exception:
+        managed_keys = []
 
     # Only trust a stored managed_playlist_id for deletion if it has a v2 verified ownership proof!
-    # Legacy unverified IDs from older versions are treated as untrusted (never deleted, P0).
     is_verified_managed = bool(
         managed_pl_id
         and managed_srv_id == machine_id
@@ -683,87 +832,191 @@ async def _update_plex_playlist(
     )
     if not is_verified_managed:
         managed_pl_id = ""
+        managed_batch_date = ""
+        managed_keys = []
 
-    # Snapshot ALL pre-existing playlist IDs BEFORE creation (A)
+    # Snapshot ALL pre-existing playlist IDs BEFORE creation
     pl_data = await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
     existing_pls = pl_data.get("MediaContainer", {}).get("Metadata", []) or []
     pre_existing_ids = {str(pl.get("ratingKey") or "").strip() for pl in existing_pls if pl.get("ratingKey")}
+    existing_by_id = {str(pl.get("ratingKey") or "").strip(): pl for pl in existing_pls if pl.get("ratingKey")}
+
+    server_pending_ids = {
+        it["id"] for it in pending_deletes if it.get("server_id") == machine_id and it.get("id")
+    }
+    known_managed_ids = ({managed_pl_id} if managed_pl_id else set()) | server_pending_ids
 
     old_managed_exists = bool(is_verified_managed and managed_pl_id and managed_pl_id in pre_existing_ids)
     unmanaged_same_name = [
         pl for pl in existing_pls
         if (pl.get("title") or "").strip() == cfg.playlist_name
-        and str(pl.get("ratingKey") or "").strip() != managed_pl_id
+        and str(pl.get("ratingKey") or "").strip() not in known_managed_ids
     ]
 
     # If user already has an unmanaged playlist with the same title, write to a non-colliding managed title
     target_title = f"{cfg.playlist_name} (Easy Music)" if unmanaged_same_name else cfg.playlist_name
 
-    # Step 1: Create NEW playlist FIRST and verify ownership strictly against pre_existing_ids!
-    uri = f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/{','.join(rating_keys)}"
-    resp = await client.post(
-        f"{cfg.url}/playlists",
-        headers=_plex_headers(cfg.token),
-        params={
-            "type": "audio",
-            "title": target_title,
-            "smart": "0",
-            "uri": uri,
-        },
-    )
-    resp.raise_for_status()
+    active_pl_id = ""
+    verified_count = 0
+    reused_playlist = False
 
-    new_pl_id = ""
-    try:
-        created_data = resp.json()
-        meta_list = (created_data or {}).get("MediaContainer", {}).get("Metadata", []) or []
-        if meta_list:
-            cand_id = str(meta_list[0].get("ratingKey") or "").strip()
-            if cand_id and cand_id not in pre_existing_ids:
-                new_pl_id = cand_id
-    except Exception:
+    # Retry optimization: if our verified managed playlist ALREADY exists on Plex for this exact batch & tracks,
+    # verify its items and reuse it instead of creating a duplicate playlist!
+    if (
+        old_managed_exists
+        and batch_date
+        and managed_batch_date == batch_date
+        and managed_keys == rating_keys
+    ):
+        ok_reuse, v_cnt, _ = await _verify_plex_playlist_items(
+            client, cfg, managed_pl_id, rating_keys, max_attempts=2
+        )
+        if ok_reuse:
+            active_pl_id = managed_pl_id
+            verified_count = v_cnt
+            reused_playlist = True
+            cur_title = (existing_by_id.get(active_pl_id, {}).get("title") or "").strip()
+            if cur_title != target_title:
+                rename_resp = await client.put(
+                    f"{cfg.url}/playlists/{active_pl_id}",
+                    headers=_plex_headers(cfg.token),
+                    params={"title": target_title},
+                )
+                rename_resp.raise_for_status()
+
+    if not active_pl_id:
+        # Step 1: Create NEW playlist using a unique per-sync temporary title (P0)
+        nonce = uuid.uuid4().hex[:8]
+        temp_title = f"{target_title} [EM-{nonce}]"
+        uri = f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/{','.join(rating_keys)}"
+        resp = await client.post(
+            f"{cfg.url}/playlists",
+            headers=_plex_headers(cfg.token),
+            params={
+                "type": "audio",
+                "title": temp_title,
+                "smart": "0",
+                "uri": uri,
+            },
+        )
+        resp.raise_for_status()
+
         new_pl_id = ""
-
-    if not new_pl_id:
-        # Fallback lookup when POST returned empty body: ONLY accept a UNIQUE brand-new ID not in pre_existing_ids (A)
-        pl_after = await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
-        after_pls = pl_after.get("MediaContainer", {}).get("Metadata", []) or []
-        brand_new = []
-        for pl in after_pls:
-            rk = str(pl.get("ratingKey") or "").strip()
-            if not rk or rk in pre_existing_ids:
-                continue
-            if (pl.get("title") or "").strip() != target_title:
-                continue
-            lc = pl.get("leafCount")
-            if lc is not None:
-                try:
-                    if int(lc) != len(rating_keys):
-                        continue
-                except Exception:
-                    pass
-            brand_new.append(rk)
-        if len(brand_new) == 1:
-            new_pl_id = brand_new[0]
-
-    if not new_pl_id or new_pl_id in pre_existing_ids:
-        raise RuntimeError("新建 Plex 歌单后无法唯一确认新歌单归属，已停止替换并保留原有歌单")
-
-    # Step 2: Persist new managed playlist ID, server ID & v2 proof ATOMICALLY in ONE transaction BEFORE deleting old (P0)
-    async with AsyncSessionLocal() as session:
-        await set_setting_value(session, "plex.managed_playlist_id", new_pl_id, commit=False)
-        await set_setting_value(session, "plex.managed_server_id", machine_id, commit=False)
-        await set_setting_value(session, "plex.managed_playlist_verified_v2", f"{machine_id}:{new_pl_id}", commit=False)
-        await session.commit()
-
-    # Step 3: ONLY delete the previous Easy Music managed playlist ID (never unmanaged same-name playlists!)
-    if old_managed_exists and managed_pl_id and managed_pl_id != new_pl_id:
         try:
-            await client.delete(f"{cfg.url}/playlists/{managed_pl_id}", headers=_plex_headers(cfg.token))
+            created_data = resp.json()
+            meta_list = (created_data or {}).get("MediaContainer", {}).get("Metadata", []) or []
+            if meta_list and isinstance(meta_list[0], dict):
+                cand_id = str(meta_list[0].get("ratingKey") or "").strip()
+                cand_title = str(meta_list[0].get("title") or "").strip()
+                if cand_id and cand_id not in pre_existing_ids and (not cand_title or cand_title == temp_title):
+                    new_pl_id = cand_id
         except Exception:
-            pass
+            new_pl_id = ""
 
-    return True, target_title
+        if not new_pl_id:
+            # Fallback lookup when POST returned empty body: match ONLY unique brand-new ID with temp_title!
+            lookup_delays = [0.0, 0.15, 0.3, 0.5]
+            for attempt, delay in enumerate(lookup_delays):
+                if attempt > 0:
+                    await asyncio.sleep(delay)
+                pl_after = await _plex_get_json(
+                    client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"}
+                )
+                after_pls = pl_after.get("MediaContainer", {}).get("Metadata", []) or []
+                brand_new = []
+                for pl in after_pls:
+                    rk = str(pl.get("ratingKey") or "").strip()
+                    if not rk or rk in pre_existing_ids:
+                        continue
+                    if (pl.get("title") or "").strip() != temp_title:
+                        continue
+                    brand_new.append(rk)
+                if len(brand_new) == 1:
+                    new_pl_id = brand_new[0]
+                    break
+                if len(brand_new) > 1:
+                    break
+
+        if not new_pl_id or new_pl_id in pre_existing_ids:
+            raise RuntimeError("新建 Plex 歌单后无法通过唯一临时名确认新歌单归属，已停止替换并保留原有歌单")
+
+        # Step 2: Read back & strictly verify playlist items, count, and order BEFORE renaming or replacing (P1)
+        items_ok, v_cnt, verify_err = await _verify_plex_playlist_items(
+            client, cfg, new_pl_id, rating_keys, max_attempts=4
+        )
+        if not items_ok:
+            await _try_cleanup_temp_playlist(client, cfg, new_pl_id)
+            raise RuntimeError(
+                f"新 Plex 歌单曲目回读校验失败（{verify_err}，已验证 {v_cnt}/{len(rating_keys)} 首），已保留原有歌单并暂停清理"
+            )
+
+        # Step 3: Rename verified temporary playlist to target_title BEFORE saving ownership or deleting old (P0)
+        try:
+            rename_resp = await client.put(
+                f"{cfg.url}/playlists/{new_pl_id}",
+                headers=_plex_headers(cfg.token),
+                params={"title": target_title},
+            )
+            rename_resp.raise_for_status()
+        except Exception as exc:
+            await _try_cleanup_temp_playlist(client, cfg, new_pl_id)
+            raise RuntimeError(f"新 Plex 歌单改名失败（{exc}），已清理临时歌单并保留原有歌单")
+
+        # Step 4: Atomically persist new verified ownership + enqueue old managed playlist ID for deletion
+        if old_managed_exists and managed_pl_id and managed_pl_id != new_pl_id:
+            if not any(it.get("server_id") == machine_id and it.get("id") == managed_pl_id for it in pending_deletes):
+                pending_deletes.append(
+                    {"id": managed_pl_id, "server_id": machine_id, "batch_date": managed_batch_date}
+                )
+
+        async with AsyncSessionLocal() as session:
+            await set_setting_value(session, "plex.managed_playlist_id", new_pl_id, commit=False)
+            await set_setting_value(session, "plex.managed_server_id", machine_id, commit=False)
+            await set_setting_value(
+                session, "plex.managed_playlist_verified_v2", f"{machine_id}:{new_pl_id}", commit=False
+            )
+            await set_setting_value(session, "plex.managed_playlist_batch_date", batch_date, commit=False)
+            await set_setting_value(
+                session, "plex.managed_playlist_keys_json", json.dumps(rating_keys, ensure_ascii=False), commit=False
+            )
+            await set_setting_value(session, "plex.managed_playlist_title", target_title, commit=False)
+            await _save_pending_delete_playlists(session, pending_deletes, commit=False)
+            await session.commit()
+
+        active_pl_id = new_pl_id
+        verified_count = v_cnt
+
+    # Step 5: Delete & confirm ALL pending old managed playlist IDs for this server (never touching active_pl_id)
+    remaining_pending: list[dict[str, str]] = []
+    delete_errors: list[str] = []
+    for item in pending_deletes:
+        if item.get("server_id") != machine_id:
+            remaining_pending.append(item)
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid or pid == active_pl_id:
+            continue
+        del_ok, del_err = await _delete_and_confirm_plex_playlist(client, cfg, pid)
+        if not del_ok:
+            remaining_pending.append(item)
+            delete_errors.append(f"#{pid}({del_err})")
+
+    async with AsyncSessionLocal() as session:
+        await _save_pending_delete_playlists(session, remaining_pending, commit=True)
+
+    server_remaining_ids = [
+        it["id"] for it in remaining_pending if it.get("server_id") == machine_id and it.get("id")
+    ]
+    return {
+        "playlist_updated": True,
+        "playlist_id": active_pl_id,
+        "playlist_name": target_title,
+        "verified_in_playlist": verified_count,
+        "reused_playlist": reused_playlist,
+        "old_playlist_deleted": len(server_remaining_ids) == 0,
+        "pending_delete_ids": server_remaining_ids,
+        "delete_error": "；".join(delete_errors),
+    }
 
 
 async def _persist_last_sync_state() -> None:
@@ -944,8 +1197,19 @@ async def sync_daily_to_plex(
                     raise RuntimeError("今日推荐曲目全部准备失败，已中止同步并保留往期文件与旧歌单")
 
                 if len(ready_files) < len(recs) and not allow_partial:
+                    _sync_state.last_result = {
+                        "ok": False,
+                        "partial_prepare_blocked": True,
+                        "batch_date": batch_date,
+                        "total": len(recs),
+                        "prepared": len(ready_files),
+                        "failed": failed,
+                        "matched_in_plex": 0,
+                        "verified_in_playlist": 0,
+                        "auto_cleanup": cfg.auto_cleanup,
+                    }
                     raise RuntimeError(
-                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，失败 {failed} 首），已保留旧歌单并暂停清理（如需发布部分结果请显式启用 allow_partial）"
+                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，缺失 {len(recs) - len(ready_files)} 首），已保留旧歌单并暂停清理（如需发布部分结果请显式启用 allow_partial）"
                     )
 
                 # 5. Trigger Plex scan and wait for tracks to appear
@@ -1013,14 +1277,28 @@ async def sync_daily_to_plex(
                         f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {missing_cnt} 首），已保留旧歌单并跳过清理"
                     )
 
-                # 6. Safely create/verify new managed Plex playlist BEFORE removing old managed playlist (P0-02, A)
+                # 6. Safely create/verify new managed Plex playlist BEFORE removing old managed playlist (P0, P1)
                 _sync_state.stage = "updating_playlist"
-                _sync_state.message = f"正在更新 Plex 歌单「{cfg.playlist_name}」..."
-                playlist_updated, effective_playlist_name = await _update_plex_playlist(client, cfg, machine_id, matched_keys)
+                _sync_state.message = f"正在更新并校验 Plex 歌单「{cfg.playlist_name}」..."
+                pl_res = await _update_plex_playlist(
+                    client, cfg, machine_id, matched_keys, batch_date=batch_date
+                )
+                playlist_updated = bool(pl_res.get("playlist_updated"))
+                effective_playlist_name = str(pl_res.get("playlist_name") or cfg.playlist_name)
+                verified_in_playlist = int(pl_res.get("verified_in_playlist") or 0)
+                old_playlist_deleted = bool(pl_res.get("old_playlist_deleted", True))
+                pending_delete_ids = list(pl_res.get("pending_delete_ids") or [])
+                delete_error = str(pl_res.get("delete_error") or "")
+                reused_playlist = bool(pl_res.get("reused_playlist"))
 
-                # 7. Cleanup old managed batches ONLY AFTER promotion succeeded AND playlist update succeeded (P0-01, B)
+                # 7. Cleanup old managed batches ONLY AFTER promotion, playlist verification, AND old playlist deletion ALL succeed!
                 cleanup_skipped_reason = ""
-                if cfg.auto_cleanup:
+                if not old_playlist_deleted:
+                    cleanup_skipped_reason = (
+                        f"旧受管歌单（{', '.join(pending_delete_ids)}）删除失败（{delete_error}），"
+                        "已保留旧暂存批次以保护旧歌单引用，重试同步将仅补完删除与清理"
+                    )
+                elif cfg.auto_cleanup:
                     if not promote_ok:
                         cleanup_skipped_reason = f"评分/留存异常（{promote_err}），已暂停清理旧暂存文件"
                     elif not playlist_updated:
@@ -1032,21 +1310,38 @@ async def sync_daily_to_plex(
                             staging_root, keep_date=batch_date, exclude_paths=matched_plex_paths
                         )
 
-                summary_msg = (
-                    f"同步完成：歌单「{effective_playlist_name}」已入列 {matched_in_plex}/{len(recs)} 首"
-                    f"（新下载 {downloaded} · 复用 {reused + linked_local}"
-                    + (f" · 失败 {failed}" if failed else "")
-                    + (f" · 留存主库 {promoted}" if promoted else "")
-                    + (f" · 移入回收区 {cleaned}" if cleaned else "")
-                    + (f" · {cleanup_skipped_reason}" if cleanup_skipped_reason else "")
-                    + "）"
+                partial_success = (not old_playlist_deleted) or (not promote_ok)
+                sync_ok = not partial_success
+
+                counts_text = (
+                    f"准备 {len(ready_files)}/{len(recs)} 首 · "
+                    f"Plex 扫描 {matched_in_plex} 首 · "
+                    f"已验证入列 {verified_in_playlist} 首"
                 )
-                _sync_state.stage = "completed"
+                details_parts = [f"新下载 {downloaded} · 复用 {reused + linked_local}"]
+                if reused_playlist:
+                    details_parts.append("复用已验证歌单")
+                if failed:
+                    details_parts.append(f"失败 {failed}")
+                if promoted:
+                    details_parts.append(f"留存主库 {promoted}")
+                if cleaned:
+                    details_parts.append(f"移入回收区 {cleaned}")
+                if cleanup_skipped_reason:
+                    details_parts.append(cleanup_skipped_reason)
+
+                status_prefix = "部分成功" if partial_success else "同步完成"
+                summary_msg = f"{status_prefix}：歌单「{effective_playlist_name}」{counts_text}（{' · '.join(details_parts)}）"
+
+                _sync_state.stage = "partial" if partial_success else "completed"
+                _sync_state.error = cleanup_skipped_reason if partial_success else ""
                 _sync_state.message = summary_msg
                 _sync_state.last_sync_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 _sync_state.last_batch_date = batch_date
                 _sync_state.last_result = {
-                    "ok": True,
+                    "ok": sync_ok,
+                    "partial_success": partial_success,
+                    "partial_prepare_blocked": False,
                     "batch_date": batch_date,
                     "total": len(recs),
                     "prepared": len(ready_files),
@@ -1059,7 +1354,12 @@ async def sync_daily_to_plex(
                     "cleaned": cleaned,
                     "cleanup_skipped_reason": cleanup_skipped_reason,
                     "matched_in_plex": matched_in_plex,
+                    "verified_in_playlist": verified_in_playlist,
                     "playlist_updated": playlist_updated,
+                    "reused_playlist": reused_playlist,
+                    "old_playlist_deleted": old_playlist_deleted,
+                    "pending_delete_ids": pending_delete_ids,
+                    "delete_error": delete_error,
                     "playlist_name": effective_playlist_name,
                 }
                 await _persist_last_sync_state()

@@ -218,3 +218,11 @@ class SourceHealthRecord(Base):
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     reason: Mapped[str] = mapped_column(Text, default="")
     checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PendingFavorite(Base):
+    """Per-track pending Subsonic favorite intent (unique norm_key PK prevents concurrent lost updates)."""
+    __tablename__ = "pending_favorites"
+
+    norm_key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
