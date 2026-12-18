@@ -138,16 +138,97 @@
             <ArrowDown class="w-3.5 h-3.5" />
             <span>{{ formatBytes(downloads.totalSpeedBps) }}/s</span>
           </div>
-          <button
-            type="button"
-            @click="app.applyTheme(app.theme === 'dark' ? 'light' : 'dark')"
-            class="p-2 rounded-xl btn-ghost"
-            :title="app.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
-            :aria-label="app.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
-          >
-            <Sun v-if="app.theme === 'dark'" class="w-4 h-4" />
-            <Moon v-else class="w-4 h-4" />
-          </button>
+          <div ref="themeMenuRoot" class="relative">
+            <button
+              type="button"
+              @click="themeMenuOpen = !themeMenuOpen"
+              class="px-2.5 py-2 rounded-xl btn-ghost inline-flex items-center gap-1.5 text-xs font-medium"
+              :title="themeButtonTitle"
+              :aria-label="themeButtonTitle"
+              aria-haspopup="menu"
+              :aria-expanded="themeMenuOpen"
+            >
+              <span class="relative inline-flex items-center justify-center">
+                <Monitor v-if="app.themeMode === 'system'" class="w-4 h-4" />
+                <Sun v-else-if="app.theme === 'light'" class="w-4 h-4" style="color: var(--amber)" />
+                <Moon v-else class="w-4 h-4" style="color: var(--accent-2)" />
+                <span
+                  v-if="app.themeMode === 'schedule'"
+                  class="absolute -right-1 -bottom-1 w-2 h-2 rounded-full ring-2"
+                  style="background: var(--accent); --tw-ring-color: var(--bg-panel)"
+                  aria-hidden="true"
+                />
+              </span>
+              <span class="hidden sm:inline" style="color: var(--text-secondary)">{{ themeModeShortLabel }}</span>
+            </button>
+
+            <div
+              v-if="themeMenuOpen"
+              role="menu"
+              aria-label="外观主题模式"
+              class="theme-menu em-modal-card absolute right-0 mt-2 w-64 max-w-[calc(100vw-1.5rem)] p-2 z-50 space-y-1"
+            >
+              <div class="px-2.5 py-1 flex items-center justify-between text-[11px]" style="color: var(--text-muted)">
+                <span>外观模式</span>
+                <span>{{ app.theme === "light" ? "当前白天" : "当前黑夜" }}</span>
+              </div>
+
+              <button
+                v-for="opt in themeModeOptions"
+                :key="opt.value"
+                type="button"
+                role="menuitemradio"
+                :aria-checked="app.themeMode === opt.value"
+                @click="selectThemeMode(opt.value)"
+                class="theme-option w-full px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-left"
+                :class="{ 'theme-option--active': app.themeMode === opt.value }"
+              >
+                <span class="flex items-center gap-2.5 min-w-0">
+                  <component :is="opt.icon" class="w-4 h-4 shrink-0" />
+                  <span class="min-w-0">
+                    <span class="block text-xs font-semibold leading-tight">{{ opt.label }}</span>
+                    <span class="block text-[11px] truncate mt-0.5" style="color: var(--text-muted)">
+                      {{ opt.desc }}
+                    </span>
+                  </span>
+                </span>
+                <Check v-if="app.themeMode === opt.value" class="w-4 h-4 shrink-0" />
+              </button>
+
+              <!-- Quick schedule time controls when schedule mode is active -->
+              <div
+                v-if="app.themeMode === 'schedule'"
+                class="mt-1.5 pt-2 px-2 pb-1 border-t space-y-2"
+                style="border-color: var(--border-subtle)"
+              >
+                <div class="grid grid-cols-2 gap-2">
+                  <label class="space-y-1 block">
+                    <span class="block text-[11px]" style="color: var(--text-muted)">白天开始</span>
+                    <input
+                      type="time"
+                      :value="app.themeSchedule.dayStart"
+                      @change="onQuickScheduleChange('dayStart', $event)"
+                      class="em-input w-full px-2 py-1 rounded-lg text-xs outline-none tabular-nums"
+                      style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+                    />
+                  </label>
+                  <label class="space-y-1 block">
+                    <span class="block text-[11px]" style="color: var(--text-muted)">黑夜开始</span>
+                    <input
+                      type="time"
+                      :value="app.themeSchedule.nightStart"
+                      @change="onQuickScheduleChange('nightStart', $event)"
+                      class="em-input w-full px-2 py-1 rounded-lg text-xs outline-none tabular-nums"
+                      style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+                    />
+                  </label>
+                </div>
+                <p class="text-[11px] leading-snug" style="color: var(--text-muted)">
+                  {{ app.nextScheduleSwitchText }}
+                </p>
+              </div>
+            </div>
+          </div>
           <RouterLink
             to="/settings"
             class="md:hidden p-2 rounded-lg"
@@ -257,9 +338,12 @@ import {
   ArrowDown,
   AudioWaveform,
   CalendarHeart,
+  Check,
+  Clock,
   Download,
   Library,
   ListPlus,
+  Monitor,
   Moon,
   Search,
   Settings,
@@ -267,7 +351,7 @@ import {
   X,
 } from "lucide-vue-next";
 import { api, formatBytes } from "./api/client";
-import { useAppStore } from "./stores/app";
+import { useAppStore, type ThemeMode } from "./stores/app";
 import { useDownloadsStore } from "./stores/downloads";
 import { usePlayerStore } from "./stores/player";
 import MiniPlayer from "./components/MiniPlayer.vue";
@@ -281,9 +365,86 @@ const player = usePlayerStore();
 const globalQuery = ref("");
 const globalSearchInput = ref<HTMLInputElement | null>(null);
 const toastHost = ref<HTMLElement | null>(null);
+const themeMenuRoot = ref<HTMLElement | null>(null);
+const themeMenuOpen = ref(false);
 const loginPassword = ref("");
 const loginError = ref("");
 const loggingIn = ref(false);
+
+const themeModeShortLabel = computed(() => {
+  switch (app.themeMode) {
+    case "schedule":
+      return "定时";
+    case "system":
+      return "系统";
+    case "light":
+      return "白天";
+    case "dark":
+      return "黑夜";
+  }
+});
+
+const themeButtonTitle = computed(() => {
+  if (app.themeMode === "schedule") {
+    return `主题：按时间自动（${app.nextScheduleSwitchText}）`;
+  }
+  if (app.themeMode === "system") {
+    return `主题：跟随系统（当前${app.systemPrefersDark ? "黑夜" : "白天"}）`;
+  }
+  return app.themeMode === "light" ? "主题：白天模式（点击切换）" : "主题：黑夜模式（点击切换）";
+});
+
+const themeModeOptions = computed(() => [
+  {
+    value: "schedule" as ThemeMode,
+    label: "按时间自动",
+    desc: `${app.themeSchedule.dayStart}–${app.themeSchedule.nightStart} 白天`,
+    icon: Clock,
+  },
+  {
+    value: "light" as ThemeMode,
+    label: "白天模式",
+    desc: "始终明亮清透",
+    icon: Sun,
+  },
+  {
+    value: "dark" as ThemeMode,
+    label: "黑夜模式",
+    desc: "始终深邃护眼",
+    icon: Moon,
+  },
+  {
+    value: "system" as ThemeMode,
+    label: "跟随系统",
+    desc: `当前系统为${app.systemPrefersDark ? "深色" : "浅色"}`,
+    icon: Monitor,
+  },
+]);
+
+function selectThemeMode(mode: ThemeMode) {
+  app.setThemeMode(mode);
+  if (mode !== "schedule") {
+    themeMenuOpen.value = false;
+  }
+}
+
+function onQuickScheduleChange(field: "dayStart" | "nightStart", ev: Event) {
+  const value = (ev.target as HTMLInputElement).value;
+  if (!value) return;
+  if (field === "dayStart") {
+    app.setThemeSchedule(value, app.themeSchedule.nightStart);
+  } else {
+    app.setThemeSchedule(app.themeSchedule.dayStart, value);
+  }
+}
+
+function onDocumentPointerDown(e: PointerEvent) {
+  if (!themeMenuOpen.value) return;
+  const target = e.target as Node | null;
+  if (themeMenuRoot.value && target && !themeMenuRoot.value.contains(target)) {
+    themeMenuOpen.value = false;
+  }
+}
 
 const supportsNativePopover =
   typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
@@ -378,6 +539,10 @@ async function initAuthenticatedData() {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && themeMenuOpen.value) {
+    themeMenuOpen.value = false;
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     globalSearchInput.value?.focus();
@@ -387,6 +552,7 @@ function onKeydown(e: KeyboardEvent) {
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
+  document.addEventListener("pointerdown", onDocumentPointerDown);
   await app.checkAuth();
   if (app.authenticated) {
     await initAuthenticatedData();
@@ -395,6 +561,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
+  document.removeEventListener("pointerdown", onDocumentPointerDown);
   downloads.disconnectSSE();
 });
 </script>

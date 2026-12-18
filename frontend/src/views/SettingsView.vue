@@ -236,15 +236,15 @@
           </div>
           <label class="flex items-center justify-between cursor-pointer">
             <span style="color: var(--text-secondary)">同时下载同名 .lrc 歌词</span>
-            <input v-model="form.download_lyric" type="checkbox" class="w-4 h-4 accent-[#5BE1B5]" />
+            <input v-model="form.download_lyric" type="checkbox" class="w-4 h-4" />
           </label>
           <label class="flex items-center justify-between cursor-pointer">
             <span style="color: var(--text-secondary)">保存专辑目录 cover.jpg</span>
-            <input v-model="form.save_cover_file" type="checkbox" class="w-4 h-4 accent-[#5BE1B5]" />
+            <input v-model="form.save_cover_file" type="checkbox" class="w-4 h-4" />
           </label>
           <label class="flex items-center justify-between cursor-pointer">
             <span style="color: var(--text-secondary)">允许跨源自动兜底匹配</span>
-            <input v-model="form.allow_fallback" type="checkbox" class="w-4 h-4 accent-[#5BE1B5]" />
+            <input v-model="form.allow_fallback" type="checkbox" class="w-4 h-4" />
           </label>
         </div>
         <button @click="saveSettings" class="btn-primary px-4 py-2 text-xs">保存下载偏好</button>
@@ -253,24 +253,111 @@
       <div class="panel p-5 space-y-4">
         <h2 class="text-base font-bold">外观与访问安全</h2>
         <div class="space-y-4 text-sm">
-          <div class="flex items-center justify-between">
-            <span style="color: var(--text-secondary)">界面主题</span>
-            <div class="flex gap-1.5">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <span style="color: var(--text-secondary)">界面主题</span>
+              <span class="text-xs" style="color: var(--text-muted)">
+                当前：{{ app.theme === "light" ? "白天模式" : "黑夜模式" }}
+              </span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               <button
-                @click="app.applyTheme('dark')"
-                class="px-3 py-1.5 rounded-lg text-xs"
-                :style="app.theme === 'dark' ? { background: 'var(--accent-soft)', color: 'var(--accent)' } : { background: 'var(--bg-app)' }"
+                type="button"
+                @click="app.setThemeMode('schedule')"
+                class="px-2.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                :style="
+                  app.themeMode === 'schedule'
+                    ? { background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' }
+                    : { background: 'var(--bg-app)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                "
               >
-                深色
+                <Clock class="w-3.5 h-3.5" />
+                <span>按时间自动</span>
               </button>
               <button
-                @click="app.applyTheme('light')"
-                class="px-3 py-1.5 rounded-lg text-xs"
-                :style="app.theme === 'light' ? { background: 'var(--accent-soft)', color: 'var(--accent)' } : { background: 'var(--bg-app)' }"
+                type="button"
+                @click="app.setThemeMode('light')"
+                class="px-2.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                :style="
+                  app.themeMode === 'light'
+                    ? { background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' }
+                    : { background: 'var(--bg-app)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                "
               >
-                浅色
+                <Sun class="w-3.5 h-3.5" />
+                <span>白天</span>
+              </button>
+              <button
+                type="button"
+                @click="app.setThemeMode('dark')"
+                class="px-2.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                :style="
+                  app.themeMode === 'dark'
+                    ? { background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' }
+                    : { background: 'var(--bg-app)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                "
+              >
+                <Moon class="w-3.5 h-3.5" />
+                <span>黑夜</span>
+              </button>
+              <button
+                type="button"
+                @click="app.setThemeMode('system')"
+                class="px-2.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                :style="
+                  app.themeMode === 'system'
+                    ? { background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' }
+                    : { background: 'var(--bg-app)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                "
+              >
+                <Monitor class="w-3.5 h-3.5" />
+                <span>跟随系统</span>
               </button>
             </div>
+
+            <div
+              v-if="app.themeMode === 'schedule'"
+              class="p-3 rounded-xl space-y-2.5"
+              style="background: var(--bg-app); border: 1px solid var(--border-subtle)"
+            >
+              <div class="grid grid-cols-2 gap-3">
+                <label class="space-y-1 block">
+                  <span class="block text-xs" style="color: var(--text-secondary)">白天开始时间</span>
+                  <input
+                    type="time"
+                    :value="app.themeSchedule.dayStart"
+                    @change="onScheduleTimeChange('dayStart', $event)"
+                    class="em-input w-full px-2.5 py-1.5 rounded-lg text-xs outline-none tabular-nums"
+                    style="background: var(--bg-panel); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+                  />
+                </label>
+                <label class="space-y-1 block">
+                  <span class="block text-xs" style="color: var(--text-secondary)">黑夜开始时间</span>
+                  <input
+                    type="time"
+                    :value="app.themeSchedule.nightStart"
+                    @change="onScheduleTimeChange('nightStart', $event)"
+                    class="em-input w-full px-2.5 py-1.5 rounded-lg text-xs outline-none tabular-nums"
+                    style="background: var(--bg-panel); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+                  />
+                </label>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]" style="color: var(--text-muted)">
+                <span>{{ app.nextScheduleSwitchText }}</span>
+                <button
+                  type="button"
+                  @click="app.resetThemeSchedule()"
+                  class="underline hover:opacity-80"
+                  style="color: var(--accent)"
+                >
+                  恢复默认 (07:00 / 19:00)
+                </button>
+              </div>
+            </div>
+
+            <p v-else-if="app.themeMode === 'system'" class="text-xs" style="color: var(--text-muted)">
+              自动同步设备外观（当前系统偏好：{{ app.systemPrefersDark ? "深色" : "浅色" }}）
+            </p>
           </div>
 
           <div class="pt-3 border-t space-y-2.5" style="border-color: var(--border-subtle)">
@@ -309,7 +396,7 @@
                 <div>启用访问密码保护</div>
                 <div class="text-xs" style="color: var(--text-muted)">局域网默认关闭，公网反代建议开启</div>
               </div>
-              <input v-model="form.auth_enabled" type="checkbox" class="w-4 h-4 accent-[#5BE1B5]" />
+              <input v-model="form.auth_enabled" type="checkbox" class="w-4 h-4" />
             </label>
             <input
               v-model="newPassword"
@@ -378,11 +465,21 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
-import { Activity } from "lucide-vue-next";
+import { Activity, Clock, Monitor, Moon, Sun } from "lucide-vue-next";
 import { api, type SourceSummary } from "../api/client";
 import { useAppStore } from "../stores/app";
 
 const app = useAppStore();
+
+function onScheduleTimeChange(field: "dayStart" | "nightStart", ev: Event) {
+  const value = (ev.target as HTMLInputElement).value;
+  if (!value) return;
+  if (field === "dayStart") {
+    app.setThemeSchedule(value, app.themeSchedule.nightStart);
+  } else {
+    app.setThemeSchedule(app.themeSchedule.dayStart, value);
+  }
+}
 
 const testingAll = ref(false);
 const testingSource = ref("");

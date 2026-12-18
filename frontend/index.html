@@ -1,11 +1,46 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#070a12" />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("easy_music_theme_mode");
+          if (mode !== "schedule" && mode !== "system" && mode !== "light" && mode !== "dark") {
+            var legacy = localStorage.getItem("easy_music_theme");
+            mode = legacy === "light" || legacy === "dark" ? legacy : "schedule";
+          }
+          var resolved = "dark";
+          if (mode === "light" || mode === "dark") {
+            resolved = mode;
+          } else if (mode === "system") {
+            resolved = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+          } else {
+            var d = "07:00", n = "19:00";
+            try {
+              var s = JSON.parse(localStorage.getItem("easy_music_theme_schedule") || "null");
+              if (s && /^([01]\d|2[0-3]):[0-5]\d$/.test(s.dayStart)) d = s.dayStart;
+              if (s && /^([01]\d|2[0-3]):[0-5]\d$/.test(s.nightStart)) n = s.nightStart;
+            } catch (_) {}
+            var dm = +d.slice(0, 2) * 60 + +d.slice(3);
+            var nm = +n.slice(0, 2) * 60 + +n.slice(3);
+            var now = new Date();
+            var cm = now.getHours() * 60 + now.getMinutes();
+            resolved = dm === nm ? "light" : dm < nm ? (cm >= dm && cm < nm ? "light" : "dark") : (cm >= dm || cm < nm ? "light" : "dark");
+          }
+          document.documentElement.setAttribute("data-theme", resolved);
+          var cs = document.querySelector('meta[name="color-scheme"]');
+          if (cs) cs.content = mode === "system" ? "light dark" : resolved;
+          var tc = document.querySelector('meta[name="theme-color"]');
+          if (tc) tc.content = resolved === "light" ? "#eef2fb" : "#070a12";
+        } catch (_) {}
+      })();
+    </script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
     <link rel="apple-touch-icon" href="/favicon.svg?v=2" />
-    <meta name="theme-color" content="#0C1119" />
     <title>Easy Music</title>
   </head>
   <body>
