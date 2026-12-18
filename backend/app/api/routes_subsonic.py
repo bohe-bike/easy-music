@@ -292,22 +292,25 @@ def _track_to_subsonic(t: LibraryTrack) -> dict[str, Any]:
     return item
 
 
-def _rec_to_subsonic(r: DailyRecommendation, local_match: Optional[LibraryTrack] = None) -> dict[str, Any]:
+def _rec_to_subsonic(
+    r: DailyRecommendation,
+    local_match: Optional[LibraryTrack] = None,
+    today: str = "",
+) -> dict[str, Any]:
     if local_match:
-        d = _track_to_subsonic(local_match)
-        d["id"] = f"rec-{r.id}"
-        d["coverArt"] = f"tr-{local_match.id}" if local_match.has_cover else f"rec-{r.id}"
-        return d
+        return _track_to_subsonic(local_match)
 
     artist = (r.artist or "未知歌手").strip()
-    album = (r.album or "每日推荐").strip()
+    album = f"今日每日推荐 ({today})" if today else "今日每日推荐"
     return {
         "id": f"rec-{r.id}",
-        "parent": "pl-daily",
+        "parent": "al-daily",
         "isDir": False,
         "title": r.title,
         "album": album,
         "artist": artist,
+        "track": max(1, int(r.position or 1)),
+        "discNumber": 1,
         "coverArt": f"rec-{r.id}",
         "size": max(1024 * 1024, int(((r.duration_ms or 240000) / 1000) * 40000)),
         "contentType": "audio/mpeg",
@@ -317,7 +320,7 @@ def _rec_to_subsonic(r: DailyRecommendation, local_match: Optional[LibraryTrack]
         "path": f"DailyRecommend/{artist} - {r.title}.mp3",
         "isVideo": False,
         "created": _iso_utc(r.created_at),
-        "albumId": _album_id(artist, album),
+        "albumId": "al-daily",
         "artistId": _artist_id(artist),
         "type": "music",
         "mediaType": "song",
@@ -339,12 +342,21 @@ async def _load_online_library_tracks() -> list[LibraryTrack]:
         )
 
 
-def _build_catalog(tracks: list[LibraryTrack]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Aggregate local library tracks into Subsonic ID3 artists and albums."""
+def _build_catalog(
+    tracks: list[LibraryTrack],
+    daily_recs: Optional[list[DailyRecommendation]] = None,
+    daily_local_map: Optional[dict[str, LibraryTrack]] = None,
+    daily_date: str = "",
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Aggregate local library tracks + online daily recommendations into Subsonic ID3 catalog."""
     albums: dict[str, dict[str, Any]] = {}
     artists: dict[str, dict[str, Any]] = {}
+    all_songs: list[dict[str, Any]] = []
 
     for t in tracks:
+        song_dict = _track_to_subsonic(t)
+        all_songs.append(song_dict)
+
         artist_name = (t.artist or "未知歌手").strip()
         album_name = (t.album or "未知专辑").strip()
         ar_id = _artist_id(artist_name)
@@ -377,9 +389,11 @@ def _build_catalog(tracks: list[LibraryTrack]) -> tuple[dict[str, dict[str, Any]
                 "_created_dt": t.created_at or datetime.min,
                 "_starred": False,
                 "_tracks": [],
+                "_song_dicts": [],
             }
         al = albums[al_id]
         al["_tracks"].append(t)
+        al["_song_dicts"].append(song_dict)
         al["songCount"] += 1
         al["duration"] += max(0, int((t.duration_ms or 0) // 1000))
         if t.is_favorite:
@@ -395,10 +409,65 @@ def _build_catalog(tracks: list[LibraryTrack]) -> tuple[dict[str, dict[str, Any]
 
         artists[ar_id]["_album_ids"].add(al_id)
 
+    # Register online daily recommendations as a virtual album ("al-daily") so clients like
+    # Symfonium that sync via search3 index every recommendation track and link pl-daily properly.
+    online_rec_songs: list[dict[str, Any]] = []
+    local_map = daily_local_map or {}
+    if daily_recs:
+        daily_ar_id = _artist_id("Easy Music 每日推荐")
+        for r in daily_recs:
+            if r.norm_key and r.norm_key in local_map:
+                continue  # Already in local library catalog
+            sdict = _rec_to_subsonic(r, local_match=None, today=daily_date)
+            online_rec_songs.append(sdict)
+            all_songs.append(sdict)
+            ar_name = (r.artist or "未知歌手").strip()
+            ar_id = _artist_id(ar_name)
+            if ar_id not in artists:
+                artists[ar_id] = {
+                    "id": ar_id,
+                    "name": ar_name,
+                    "coverArt": f"rec-{r.id}",
+                    "albumCount": 0,
+                    "_album_ids": set(),
+                    "_tracks": [],
+                    "_rec_ids": [],
+                }
+            artists[ar_id].setdefault("_rec_ids", []).append(r.id)
+            artists[ar_id]["_album_ids"].add("al-daily")
+
+        if online_rec_songs:
+            if daily_ar_id not in artists:
+                artists[daily_ar_id] = {
+                    "id": daily_ar_id,
+                    "name": "Easy Music 每日推荐",
+                    "coverArt": "pl-daily",
+                    "albumCount": 0,
+                    "_album_ids": set(),
+                    "_tracks": [],
+                }
+            artists[daily_ar_id]["_album_ids"].add("al-daily")
+            latest_rec_dt = max((r.created_at for r in daily_recs if r.created_at), default=datetime.utcnow())
+            albums["al-daily"] = {
+                "id": "al-daily",
+                "name": f"今日每日推荐 ({daily_date})" if daily_date else "今日每日推荐",
+                "artist": "Easy Music 每日推荐",
+                "artistId": daily_ar_id,
+                "coverArt": "pl-daily",
+                "songCount": len(online_rec_songs),
+                "duration": sum(s.get("duration", 0) for s in online_rec_songs),
+                "created": _iso_utc(latest_rec_dt),
+                "year": datetime.now().year,
+                "_created_dt": latest_rec_dt,
+                "_starred": False,
+                "_tracks": [],
+                "_song_dicts": online_rec_songs,
+            }
+
     for ar in artists.values():
         ar["albumCount"] = len(ar["_album_ids"])
 
-    return artists, albums
+    return artists, albums, all_songs
 
 
 def _album_public(al: dict[str, Any], include_songs: bool = False) -> dict[str, Any]:
@@ -415,11 +484,14 @@ def _album_public(al: dict[str, Any], include_songs: bool = False) -> dict[str, 
     if al.get("year"):
         out["year"] = al["year"]
     if include_songs:
-        ordered = sorted(
-            al["_tracks"],
-            key=lambda x: (_safe_int(x.disc_number, 1), _safe_int(x.track_number, 9999), x.title.lower()),
-        )
-        out["song"] = [_track_to_subsonic(t) for t in ordered]
+        if al["_tracks"]:
+            ordered = sorted(
+                al["_tracks"],
+                key=lambda x: (_safe_int(x.disc_number, 1), _safe_int(x.track_number, 9999), x.title.lower()),
+            )
+            out["song"] = [_track_to_subsonic(t) for t in ordered]
+        else:
+            out["song"] = list(al.get("_song_dicts", []))
     return out
 
 
@@ -793,14 +865,22 @@ async def _handle_cover_art(art_id: str) -> Response:
                     return Response(content=pic[0], media_type=pic[1], headers=cache_headers)
         return Response(status_code=404)
 
+    if art_id == "al-daily":
+        return await _handle_cover_art("pl-daily")
+
     if art_id.startswith("al-") or art_id.startswith("ar-"):
         tracks = await _load_online_library_tracks()
-        artists, albums = _build_catalog(tracks)
-        pool = albums.get(art_id, {}).get("_tracks", []) if art_id.startswith("al-") else artists.get(art_id, {}).get("_tracks", [])
-        for tr in pool:
-            pic = _read_local_cover_bytes(tr)
-            if pic:
-                return Response(content=pic[0], media_type=pic[1], headers=cache_headers)
+        today, daily_recs, daily_local_map = await _load_daily_recs()
+        artists, albums, _ = _build_catalog(tracks, daily_recs=daily_recs, daily_local_map=daily_local_map, daily_date=today)
+        entry = albums.get(art_id) if art_id.startswith("al-") else artists.get(art_id)
+        if entry:
+            for tr in entry.get("_tracks", []):
+                pic = _read_local_cover_bytes(tr)
+                if pic:
+                    return Response(content=pic[0], media_type=pic[1], headers=cache_headers)
+            fallback_art = entry.get("coverArt", "")
+            if fallback_art and fallback_art != art_id and (fallback_art.startswith("rec-") or fallback_art.startswith("pl-")):
+                return await _handle_cover_art(fallback_art)
         return Response(status_code=404)
 
     return Response(status_code=404)
@@ -903,9 +983,9 @@ async def subsonic_dispatch(endpoint: str, request: Request):
     if op == "getSongsByGenre":
         return _subsonic_response({"songsByGenre": {"song": []}}, fmt=fmt, callback=callback)
 
-    if op in ("scrobble", "savePlayQueue", "getPlayQueue"):
-        if op == "getPlayQueue":
-            return _subsonic_response({}, fmt=fmt, callback=callback)
+    if op in ("scrobble", "savePlayQueue", "getPlayQueue", "getBookmarks"):
+        if op == "getBookmarks":
+            return _subsonic_response({"bookmarks": {}}, fmt=fmt, callback=callback)
         return _subsonic_response({}, fmt=fmt, callback=callback)
 
     # ---------- Media Binary Endpoints (stream / download / getCoverArt) ----------
@@ -1078,7 +1158,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
         pid = _p_one(params, "id")
         if pid == "pl-daily":
             today, recs, local_map = await _load_daily_recs()
-            entries = [_rec_to_subsonic(r, local_map.get(r.norm_key)) for r in recs]
+            entries = [_rec_to_subsonic(r, local_map.get(r.norm_key), today=today) for r in recs]
             return _subsonic_response(
                 {
                     "playlist": {
@@ -1145,12 +1225,22 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                 rec = await session.get(DailyRecommendation, rid)
             if not rec:
                 return _subsonic_error(70, "Song not found", fmt=fmt, callback=callback)
-            return _subsonic_response({"song": _rec_to_subsonic(rec)}, fmt=fmt, callback=callback)
+            return _subsonic_response(
+                {"song": _rec_to_subsonic(rec, today=rec.batch_date or current_recommend_date())},
+                fmt=fmt,
+                callback=callback,
+            )
         return _subsonic_error(70, "Song not found", fmt=fmt, callback=callback)
 
     # ---------- Catalog Browsing (ID3 & Directory compatible) ----------
     tracks = await _load_online_library_tracks()
-    artists, albums = _build_catalog(tracks)
+    today, daily_recs, daily_local_map = await _load_daily_recs()
+    artists, albums, all_songs = _build_catalog(
+        tracks,
+        daily_recs=daily_recs,
+        daily_local_map=daily_local_map,
+        daily_date=today,
+    )
 
     if op in ("getArtists", "getIndexes"):
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1218,7 +1308,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
             )
         if dir_id in albums:
             al = albums[dir_id]
-            children = [_track_to_subsonic(t) for t in al["_tracks"]]
+            children = [_track_to_subsonic(t) for t in al["_tracks"]] if al["_tracks"] else list(al.get("_song_dicts", []))
             return _subsonic_response(
                 {"directory": {"id": dir_id, "parent": al["artistId"], "name": al["name"], "child": children}},
                 fmt=fmt,
@@ -1310,21 +1400,23 @@ async def subsonic_dispatch(endpoint: str, request: Request):
 
         ar_list = sorted(artists.values(), key=lambda x: x["name"].lower())
         al_list = sorted(albums.values(), key=lambda x: (x["artist"].lower(), x["name"].lower()))
-        sg_list = tracks
+        sg_list = all_songs
 
         if q:
             ar_list = [a for a in ar_list if q in a["name"].lower()]
             al_list = [a for a in al_list if q in a["name"].lower() or q in a["artist"].lower()]
             sg_list = [
-                t
-                for t in sg_list
-                if q in (t.title or "").lower() or q in (t.artist or "").lower() or q in (t.album or "").lower()
+                s
+                for s in sg_list
+                if q in (s.get("title") or "").lower()
+                or q in (s.get("artist") or "").lower()
+                or q in (s.get("album") or "").lower()
             ]
 
         res = {
             "artist": [_artist_public(a) for a in ar_list[ar_off : ar_off + ar_count]],
             "album": [_album_public(a) for a in al_list[al_off : al_off + al_count]],
-            "song": [_track_to_subsonic(t) for t in sg_list[sg_off : sg_off + sg_count]],
+            "song": sg_list[sg_off : sg_off + sg_count],
         }
         wrapper = "searchResult3" if op == "search3" else "searchResult2"
         return _subsonic_response({wrapper: res}, fmt=fmt, callback=callback)
