@@ -97,6 +97,9 @@ async def get_settings():
             "overseas_proxy_mode": proxy_info["mode"],
             "overseas_proxy": proxy_info["masked_url"],
             "auth_enabled": await is_auth_enabled(),
+            "subsonic_enabled": (await get_setting_value(session, "subsonic.enabled", "true")).lower() != "false",
+            "subsonic_username": (await get_setting_value(session, "subsonic.username", "easymusic")).strip() or "easymusic",
+            "subsonic_password": (await get_setting_value(session, "subsonic.password", "easymusic")) or "easymusic",
             "version": settings.app_version,
             "directories": check_directories(),
         }
@@ -117,6 +120,9 @@ async def update_settings(payload: SettingsUpdateRequest):
             "recommend.mode": payload.recommend_mode,
             "ui.theme": payload.theme,
             "overseas.proxy_mode": payload.overseas_proxy_mode,
+            "subsonic.enabled": ("true" if payload.subsonic_enabled else "false") if payload.subsonic_enabled is not None else None,
+            "subsonic.username": payload.subsonic_username.strip() if payload.subsonic_username and payload.subsonic_username.strip() else None,
+            "subsonic.password": payload.subsonic_password if payload.subsonic_password is not None and payload.subsonic_password != "" else None,
         }
         if payload.overseas_proxy is not None:
             raw_proxy = payload.overseas_proxy.strip()

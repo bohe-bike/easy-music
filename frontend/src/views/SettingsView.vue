@@ -416,6 +416,91 @@
       </div>
     </section>
 
+    <!-- Section 3: OpenSubsonic / Subsonic Native App Access -->
+    <section class="panel p-5 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-base font-bold">Subsonic / OpenSubsonic 原生客户端接入</h2>
+            <span
+              class="px-2 py-0.5 rounded-full text-[11px] font-medium"
+              :style="
+                form.subsonic_enabled
+                  ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+                  : { background: 'var(--bg-app)', color: 'var(--text-muted)' }
+              "
+            >
+              {{ form.subsonic_enabled ? "已开启" : "已关闭" }}
+            </span>
+          </div>
+          <p class="text-xs mt-0.5" style="color: var(--text-secondary)">
+            支持 Symfonium、音流、Tempo 等原生音乐 App 直连 · 自带「今日每日推荐」动态歌单（自动跨源完整直出，点红心自动触发 NAS 下载）与同步滚动歌词
+          </p>
+        </div>
+        <label class="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+          <span style="color: var(--text-secondary)">启用接口</span>
+          <input v-model="form.subsonic_enabled" type="checkbox" class="w-4 h-4" />
+        </label>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">服务器地址（填入客户端）</span>
+          <div class="flex gap-1.5">
+            <input
+              :value="subsonicServerUrl"
+              readonly
+              class="flex-1 min-w-0 px-3 py-2 rounded-lg text-xs outline-none select-all"
+              style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+            />
+            <button type="button" @click="copySubsonicUrl" class="btn-ghost px-3 py-2 text-xs shrink-0 inline-flex items-center gap-1">
+              <Copy class="w-3.5 h-3.5" />
+              <span>复制</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">用户名</span>
+          <input
+            v-model="form.subsonic_username"
+            placeholder="easymusic"
+            class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">连接密码（建议公网修改为强密码）</span>
+          <div class="flex gap-1.5">
+            <input
+              v-model="form.subsonic_password"
+              :type="showSubsonicPassword ? 'text' : 'password'"
+              placeholder="easymusic"
+              class="em-input flex-1 min-w-0 px-3 py-2 rounded-lg text-xs outline-none"
+              style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+            />
+            <button
+              type="button"
+              @click="showSubsonicPassword = !showSubsonicPassword"
+              class="btn-ghost px-2.5 py-2 text-xs shrink-0"
+              :aria-label="showSubsonicPassword ? '隐藏密码' : '显示密码'"
+            >
+              <EyeOff v-if="showSubsonicPassword" class="w-3.5 h-3.5" />
+              <Eye v-else class="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <span class="text-[11px]" style="color: var(--text-muted)">
+          兼容 Subsonic 1.16.1 / OpenSubsonic（支持 MD5 Token 与明文鉴权、HTTP Range 拖动、JSON/XML）
+        </span>
+        <button type="button" @click="saveSubsonic" class="btn-primary px-4 py-2 text-xs">保存 Subsonic 设置</button>
+      </div>
+    </section>
+
     <!-- Unified QR Login Modal (Mobile-safe z-[60] bottom sheet) -->
     <div
       v-if="qrModal.open"
@@ -465,7 +550,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
-import { Activity, Clock, Monitor, Moon, Sun } from "lucide-vue-next";
+import { Activity, Clock, Copy, Eye, EyeOff, Monitor, Moon, Sun } from "lucide-vue-next";
 import { api, type SourceSummary } from "../api/client";
 import { useAppStore } from "../stores/app";
 
@@ -497,8 +582,13 @@ const form = reactive({
   overseas_proxy_mode: "inherit",
   overseas_proxy: "",
   auth_enabled: false,
+  subsonic_enabled: true,
+  subsonic_username: "easymusic",
+  subsonic_password: "easymusic",
 });
 const newPassword = ref("");
+const showSubsonicPassword = ref(false);
+const subsonicServerUrl = computed(() => (typeof window !== "undefined" ? window.location.origin : ""));
 
 const qrModal = reactive({ open: false, source: "", mode: "default", key: "", image: "", statusText: "" });
 let qrTimer: number | undefined;
@@ -649,6 +739,36 @@ async function loadSettings() {
   form.overseas_proxy_mode = res.overseas_proxy_mode || "inherit";
   form.overseas_proxy = res.overseas_proxy || "";
   form.auth_enabled = res.auth_enabled;
+  form.subsonic_enabled = res.subsonic_enabled !== false;
+  form.subsonic_username = res.subsonic_username || "easymusic";
+  form.subsonic_password = res.subsonic_password || "easymusic";
+}
+
+async function copySubsonicUrl() {
+  try {
+    await navigator.clipboard.writeText(subsonicServerUrl.value);
+    app.notify("已复制 Subsonic 服务器地址", "success");
+  } catch {
+    app.notify("复制失败，请手动选中地址复制", "warning");
+  }
+}
+
+async function saveSubsonic() {
+  const uname = form.subsonic_username.trim();
+  const pw = form.subsonic_password;
+  if (!uname || !pw) {
+    app.notify("Subsonic 用户名和密码不能为空", "warning");
+    return;
+  }
+  const res = await api.put("/api/settings", {
+    subsonic_enabled: form.subsonic_enabled,
+    subsonic_username: uname,
+    subsonic_password: pw,
+  });
+  form.subsonic_enabled = res.subsonic_enabled !== false;
+  form.subsonic_username = res.subsonic_username || uname;
+  form.subsonic_password = res.subsonic_password || pw;
+  app.notify("Subsonic 客户端接入配置已保存", "success");
 }
 
 async function saveOverseasProxy() {

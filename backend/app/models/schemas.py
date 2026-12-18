@@ -159,6 +159,9 @@ class SettingsUpdateRequest(BaseModel):
     overseas_proxy: Optional[str] = None
     auth_enabled: Optional[bool] = None
     auth_password: Optional[str] = None
+    subsonic_enabled: Optional[bool] = None
+    subsonic_username: Optional[str] = None
+    subsonic_password: Optional[str] = None
 
 
 class LoginRequest(BaseModel):

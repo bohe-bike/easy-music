@@ -14,6 +14,7 @@ from sqlalchemy import select
 from app.api.routes_core import router as core_router
 from app.api.routes_library import router as library_router
 from app.api.routes_music import router as music_router
+from app.api.routes_subsonic import router as subsonic_router
 from app.core.auth import get_configured_password_hash, is_auth_enabled
 from app.core.config import check_directories, settings
 from app.core.database import AsyncSessionLocal, init_db
@@ -101,6 +102,7 @@ app.add_middleware(
 app.include_router(core_router)
 app.include_router(music_router)
 app.include_router(library_router)
+app.include_router(subsonic_router)
 
 # Serve built Vue 3 SPA static files when present (All-in-One Docker mode)
 static_path = Path(settings.static_dir)
@@ -111,7 +113,7 @@ if static_path.exists() and (static_path / "index.html").exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
+        if full_path.startswith("api/") or full_path.startswith("rest/"):
             raise HTTPException(status_code=404, detail="Not Found")
         candidate = static_path / full_path
         if full_path and candidate.is_file():
