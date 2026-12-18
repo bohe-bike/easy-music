@@ -501,6 +501,183 @@
       </div>
     </section>
 
+    <!-- Section 4: Optional Plex / Plexamp Daily Recommendation Sync -->
+    <section class="panel p-5 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-base font-bold">Plex / Plexamp 每日推荐同步</h2>
+            <span
+              class="px-2 py-0.5 rounded-full text-[11px] font-medium"
+              :style="
+                plexStatus.running
+                  ? { background: 'var(--amber-soft)', color: 'var(--amber)' }
+                  : plexForm.enabled
+                  ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
+                  : { background: 'var(--bg-app)', color: 'var(--text-muted)' }
+              "
+            >
+              {{ plexStatus.running ? "同步中..." : plexForm.enabled ? "已开启" : "未开启（可选）" }}
+            </span>
+          </div>
+          <p class="text-xs mt-0.5" style="color: var(--text-secondary)">
+            将每日推荐落地到独立子目录（不污染 Easy Music 主曲库），自动通知 Plex 扫描并更新「{{ plexForm.playlist_name || "今日每日推荐" }}」歌单；在 Plexamp 点赞/高评分的歌曲次日自动移入永久主曲库
+          </p>
+        </div>
+        <label class="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+          <span style="color: var(--text-secondary)">启用 Plex 同步</span>
+          <input v-model="plexForm.enabled" type="checkbox" class="w-4 h-4" />
+        </label>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">Plex 服务器地址（容器内请填 NAS 局域网 IP）</span>
+          <input
+            v-model="plexForm.url"
+            placeholder="例如 http://192.168.1.100:32400"
+            class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          />
+        </div>
+
+        <div class="space-y-1">
+          <div class="flex items-center justify-between">
+            <span class="block text-xs" style="color: var(--text-secondary)">
+              X-Plex-Token {{ plexForm.has_token ? "(已保存，留空不修改)" : "(必填)" }}
+            </span>
+            <button
+              type="button"
+              @click="testPlex"
+              :disabled="testingPlex"
+              class="text-[11px] font-medium underline"
+              style="color: var(--accent)"
+            >
+              {{ testingPlex ? "检测中..." : "测试连接 & 拉取音乐库" }}
+            </button>
+          </div>
+          <input
+            v-model="plexForm.token"
+            type="password"
+            :placeholder="plexForm.has_token ? plexForm.token_masked || '已配置（输入新值可覆盖）' : '在 Plex 网页端任意曲目 XML 链接里获取 X-Plex-Token'"
+            class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          />
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">目标 Plex 音乐库</span>
+          <select
+            v-if="plexSections.length"
+            v-model="plexForm.section_id"
+            class="w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          >
+            <option value="">请选择音乐库...</option>
+            <option v-for="sec in plexSections" :key="sec.id" :value="sec.id">
+              {{ sec.title }} (#{{ sec.id }})
+            </option>
+          </select>
+          <input
+            v-else
+            v-model="plexForm.section_id"
+            placeholder="点上方「拉取音乐库」或填 ID"
+            class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">Plex 歌单名称</span>
+          <input
+            v-model="plexForm.playlist_name"
+            placeholder="今日每日推荐"
+            class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">临时存放子目录 (/music/...)</span>
+          <input
+            v-model="plexForm.staging_subdir"
+            placeholder="_DailyRecommend"
+            class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          />
+        </div>
+
+        <div class="space-y-1">
+          <span class="block text-xs" style="color: var(--text-secondary)">落地音质</span>
+          <select
+            v-model="plexForm.quality"
+            class="w-full px-3 py-2 rounded-lg text-xs outline-none"
+            style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
+          >
+            <option value="320k">HQ 320K（推荐 · 省空间）</option>
+            <option value="auto">最高可用（优先 FLAC）</option>
+            <option value="flac">指定 FLAC 无损</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
+          <input v-model="plexForm.auto_sync_daily" type="checkbox" class="w-4 h-4 shrink-0" />
+          <span>每天 06:05 自动同步到 Plex</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
+          <input v-model="plexForm.promote_rated" type="checkbox" class="w-4 h-4 shrink-0" />
+          <span>Plexamp 点赞/≥3星自动移入主曲库</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
+          <input v-model="plexForm.auto_cleanup" type="checkbox" class="w-4 h-4 shrink-0" />
+          <span>次日自动清理未收藏临时文件</span>
+        </label>
+      </div>
+
+      <!-- Live sync progress or last sync summary -->
+      <div
+        v-if="plexStatus.running || plexStatus.message || plexServerName"
+        class="p-3 rounded-xl space-y-2 text-xs"
+        style="background: var(--bg-app); border: 1px solid var(--border-subtle)"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span :style="{ color: plexStatus.error ? 'var(--danger)' : 'var(--text-primary)' }">
+            {{ plexStatus.message || (plexServerName ? `已连接：${plexServerName}` : "") }}
+          </span>
+          <span v-if="plexStatus.last_sync_at" class="text-[11px]" style="color: var(--text-muted)">
+            最近同步：{{ plexStatus.last_sync_at }}
+          </span>
+        </div>
+        <div v-if="plexStatus.running && plexStatus.total > 0" class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--bg-panel)">
+          <div
+            class="h-full em-progress-fill rounded-full transition-all duration-300"
+            :style="{ width: `${Math.min(100, Math.round((plexStatus.progress / plexStatus.total) * 100))}%` }"
+          />
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <span class="text-[11px]" style="color: var(--text-muted)">
+          建议在 Plex 中新建一个独立音乐库指向 <code>/music/{{ plexForm.staging_subdir || "_DailyRecommend" }}</code>（或直接选主音乐库）
+        </span>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" @click="savePlexConfig" class="btn-ghost px-3.5 py-2 text-xs">保存 Plex 配置</button>
+          <button
+            type="button"
+            @click="triggerPlexSync"
+            :disabled="plexStatus.running"
+            class="btn-primary px-4 py-2 text-xs"
+          >
+            {{ plexStatus.running ? "正在同步..." : "立即同步今日推荐到 Plex" }}
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- Unified QR Login Modal (Mobile-safe z-[60] bottom sheet) -->
     <div
       v-if="qrModal.open"
@@ -589,6 +766,34 @@ const form = reactive({
 const newPassword = ref("");
 const showSubsonicPassword = ref(false);
 const subsonicServerUrl = computed(() => (typeof window !== "undefined" ? window.location.origin : ""));
+
+const plexForm = reactive({
+  enabled: false,
+  url: "",
+  token: "",
+  token_masked: "",
+  has_token: false,
+  section_id: "",
+  playlist_name: "今日每日推荐",
+  staging_subdir: "_DailyRecommend",
+  quality: "320k",
+  promote_rated: true,
+  auto_cleanup: true,
+  auto_sync_daily: true,
+});
+const plexSections = ref<Array<{ id: string; title: string; locations: string[] }>>([]);
+const plexServerName = ref("");
+const testingPlex = ref(false);
+const plexStatus = reactive({
+  running: false,
+  stage: "idle",
+  progress: 0,
+  total: 0,
+  message: "",
+  last_sync_at: "",
+  error: "",
+});
+let plexPollTimer: number | undefined;
 
 const qrModal = reactive({ open: false, source: "", mode: "default", key: "", image: "", statusText: "" });
 let qrTimer: number | undefined;
@@ -771,6 +976,121 @@ async function saveSubsonic() {
   app.notify("Subsonic 客户端接入配置已保存", "success");
 }
 
+function applyPlexPayload(data: any) {
+  if (data?.config) {
+    const c = data.config;
+    plexForm.enabled = Boolean(c.enabled);
+    plexForm.url = c.url || "";
+    plexForm.token = "";
+    plexForm.token_masked = c.token_masked || "";
+    plexForm.has_token = Boolean(c.has_token);
+    plexForm.section_id = c.section_id || "";
+    plexForm.playlist_name = c.playlist_name || "今日每日推荐";
+    plexForm.staging_subdir = c.staging_subdir || "_DailyRecommend";
+    plexForm.quality = c.quality || "320k";
+    plexForm.promote_rated = c.promote_rated !== false;
+    plexForm.auto_cleanup = c.auto_cleanup !== false;
+    plexForm.auto_sync_daily = c.auto_sync_daily !== false;
+  }
+  if (data?.status) {
+    Object.assign(plexStatus, data.status);
+    if (plexStatus.running) startPlexPolling();
+  }
+}
+
+async function loadPlexConfig() {
+  try {
+    const res = await api.get("/api/plex/config");
+    applyPlexPayload(res);
+  } catch {
+    // ignore
+  }
+}
+
+function startPlexPolling() {
+  if (plexPollTimer) return;
+  plexPollTimer = window.setInterval(async () => {
+    try {
+      const st = await api.get("/api/plex/status");
+      Object.assign(plexStatus, st);
+      if (!st.running) {
+        clearInterval(plexPollTimer);
+        plexPollTimer = undefined;
+        if (st.error) {
+          app.notify(`Plex 同步失败：${st.error}`, "error");
+        } else if (st.message) {
+          app.notify(st.message, "success");
+        }
+      }
+    } catch {
+      clearInterval(plexPollTimer);
+      plexPollTimer = undefined;
+    }
+  }, 1500);
+}
+
+async function testPlex() {
+  testingPlex.value = true;
+  try {
+    const res = await api.post("/api/plex/test", {
+      url: plexForm.url.trim(),
+      token: plexForm.token.trim(),
+    });
+    if (!res.ok) {
+      app.notify(res.error || "连接 Plex 失败", "error");
+      return;
+    }
+    plexServerName.value = res.server_name || "Plex";
+    plexSections.value = res.sections || [];
+    if (!plexForm.section_id && plexSections.value.length === 1) {
+      plexForm.section_id = plexSections.value[0].id;
+    }
+    app.notify(`已连接 ${plexServerName.value}，发现 ${plexSections.value.length} 个音乐库`, "success");
+  } catch (e: any) {
+    app.notify(e?.message || "连接 Plex 失败", "error");
+  } finally {
+    testingPlex.value = false;
+  }
+}
+
+async function savePlexConfig() {
+  const payload: Record<string, any> = {
+    enabled: plexForm.enabled,
+    url: plexForm.url.trim(),
+    section_id: plexForm.section_id.trim(),
+    playlist_name: plexForm.playlist_name.trim() || "今日每日推荐",
+    staging_subdir: plexForm.staging_subdir.trim() || "_DailyRecommend",
+    quality: plexForm.quality,
+    promote_rated: plexForm.promote_rated,
+    auto_cleanup: plexForm.auto_cleanup,
+    auto_sync_daily: plexForm.auto_sync_daily,
+  };
+  if (plexForm.token.trim()) {
+    payload.token = plexForm.token.trim();
+  }
+  try {
+    const res = await api.put("/api/plex/config", payload);
+    applyPlexPayload(res);
+    app.notify("Plex 同步配置已保存", "success");
+  } catch (e: any) {
+    app.notify(e?.message || "保存 Plex 配置失败", "error");
+  }
+}
+
+async function triggerPlexSync() {
+  try {
+    // Auto-save draft changes first so user doesn't have to click two buttons
+    await savePlexConfig();
+    const res = await api.post("/api/plex/sync");
+    if (res.status) Object.assign(plexStatus, res.status);
+    plexStatus.running = true;
+    startPlexPolling();
+    app.notify("已开始后台同步今日推荐到 Plex", "info");
+  } catch (e: any) {
+    app.notify(e?.message || "启动同步失败", "error");
+  }
+}
+
 async function saveOverseasProxy() {
   const res = await api.put("/api/settings", {
     overseas_proxy_mode: form.overseas_proxy_mode,
@@ -807,7 +1127,7 @@ async function saveSecurity() {
 }
 
 onMounted(async () => {
-  await Promise.all([app.fetchSources(), loadSettings()]);
+  await Promise.all([app.fetchSources(), loadSettings(), loadPlexConfig()]);
   for (const s of app.sources) {
     draftUrls[s.name] = s.api_base_url || "";
   }
@@ -815,5 +1135,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (qrTimer) clearInterval(qrTimer);
+  if (plexPollTimer) clearInterval(plexPollTimer);
 });
 </script>

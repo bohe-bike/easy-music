@@ -14,6 +14,7 @@ from sqlalchemy import select
 from app.api.routes_core import router as core_router
 from app.api.routes_library import router as library_router
 from app.api.routes_music import router as music_router
+from app.api.routes_plex import router as plex_router
 from app.api.routes_subsonic import router as subsonic_router
 from app.core.auth import get_configured_password_hash, is_auth_enabled
 from app.core.config import check_directories, settings
@@ -23,6 +24,7 @@ from app.providers.registry import registry
 from app.services.downloader import download_manager
 from app.services.library import scan_music_library
 from app.services.parser import sync_monitor
+from app.services.plex_sync import load_plex_config, sync_daily_to_plex
 from app.services.recommend import get_daily_recommendations
 
 scheduler = AsyncIOScheduler()
@@ -58,6 +60,15 @@ async def _scheduled_qq_refresh() -> None:
             await registry.update_source("qqvip", cookie=new_cookie)
 
 
+async def _scheduled_plex_daily_sync() -> None:
+    cfg = await load_plex_config()
+    if cfg.enabled and cfg.auto_sync_daily and cfg.url and cfg.token and cfg.section_id:
+        try:
+            await sync_daily_to_plex(trigger="scheduled")
+        except Exception as exc:
+            print(f"[Easy Music] Plex daily sync failed: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
@@ -79,6 +90,7 @@ async def lifespan(app: FastAPI):
 
     # Background scheduled jobs
     scheduler.add_job(get_daily_recommendations, "cron", hour=6, minute=0, id="daily_recommend_0600", replace_existing=True)
+    scheduler.add_job(_scheduled_plex_daily_sync, "cron", hour=6, minute=5, id="plex_daily_sync_0605", replace_existing=True)
     scheduler.add_job(_scheduled_monitor_sync, "interval", minutes=10, id="monitor_sync", replace_existing=True)
     scheduler.add_job(_scheduled_qq_refresh, "interval", hours=12, id="qq_cookie_refresh", replace_existing=True)
     scheduler.start()
@@ -102,6 +114,7 @@ app.add_middleware(
 app.include_router(core_router)
 app.include_router(music_router)
 app.include_router(library_router)
+app.include_router(plex_router)
 app.include_router(subsonic_router)
 
 # Serve built Vue 3 SPA static files when present (All-in-One Docker mode)

@@ -158,12 +158,19 @@ async def scan_music_library() -> dict[str, Any]:
     music_root = Path(settings.music_dir)
 
     try:
-        # Discover audio files in background thread
+        from app.services.plex_sync import get_plex_staging_subdir_cached
+
+        staging_subdir = await get_plex_staging_subdir_cached()
+
+        # Discover audio files in background thread (skip temporary Plex daily staging subdir)
         def _walk() -> list[tuple[Path, str]]:
             found: list[tuple[Path, str]] = []
             for p in music_root.rglob("*"):
                 if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS and not p.name.endswith(".part"):
-                    found.append((p, p.relative_to(music_root).as_posix()))
+                    rel = p.relative_to(music_root)
+                    if rel.parts and rel.parts[0] == staging_subdir:
+                        continue
+                    found.append((p, rel.as_posix()))
             return found
 
         files = await asyncio.to_thread(_walk)
