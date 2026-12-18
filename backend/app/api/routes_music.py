@@ -218,33 +218,48 @@ async def proxy_online_stream(
     version_tag: str = Query(default=""),
 ):
     """Stream online preview audio through backend using unified proxy client & multi-source verified fallback (#07, #10)."""
-    stream_res, _ = await resolve_cross_source_stream(
-        source=source,
-        song_id=song_id,
-        title=title,
-        artist=artist,
-        album=album,
-        duration_ms=duration_ms,
-        version_tag=version_tag,
-        quality=quality,
-        use_cache=True,
-    )
+    async def _open_upstream(use_cache_flag: bool):
+        st, _ = await resolve_cross_source_stream(
+            source=source,
+            song_id=song_id,
+            title=title,
+            artist=artist,
+            album=album,
+            duration_ms=duration_ms,
+            version_tag=version_tag,
+            quality=quality,
+            use_cache=use_cache_flag,
+        )
+        if not st or not st.url:
+            return None, None, None
+        rh = dict(st.headers or {})
+        if "range" in request.headers:
+            rh["Range"] = request.headers["range"]
+        ov = (st.resolved_source or source) == "ytmusic"
+        cli = await create_http_client(
+            overseas=ov,
+            url_hint=st.url,
+            timeout=httpx.Timeout(15.0, read=60.0),
+            headers=rh,
+        )
+        try:
+            up = await cli.send(cli.build_request("GET", st.url, headers=rh), stream=True)
+            return st, cli, up
+        except Exception:
+            await cli.aclose()
+            return st, None, None
 
-    if not stream_res or not stream_res.url:
+    stream_res, client, upstream = await _open_upstream(use_cache_flag=True)
+    # If cached direct URL expired or failed (>=400 or transport error), re-resolve once bypassing cache (P1-07)
+    if upstream is None or upstream.status_code >= 400:
+        if upstream is not None:
+            await upstream.aclose()
+        if client is not None:
+            await client.aclose()
+        stream_res, client, upstream = await _open_upstream(use_cache_flag=False)
+
+    if not stream_res or not stream_res.url or upstream is None or client is None:
         raise HTTPException(status_code=404, detail="当前曲目暂无法获取试听直链")
-
-    req_headers = dict(stream_res.headers or {})
-    if "range" in request.headers:
-        req_headers["Range"] = request.headers["range"]
-
-    is_ov = (stream_res.resolved_source or source) == "ytmusic"
-    client = await create_http_client(
-        overseas=is_ov,
-        url_hint=stream_res.url,
-        timeout=httpx.Timeout(15.0, read=60.0),
-        headers=req_headers,
-    )
-    upstream = await client.send(client.build_request("GET", stream_res.url, headers=req_headers), stream=True)
 
     resp_headers = {
         "Accept-Ranges": "bytes",

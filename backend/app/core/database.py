@@ -67,7 +67,7 @@ async def init_db() -> None:
         if "incomplete_reason" not in pb_col_names:
             await conn.execute(text("ALTER TABLE parse_batches ADD COLUMN incomplete_reason TEXT DEFAULT '历史批次缺少完整性证据，需重新解析'"))
 
-        # Recompute canonical idempotency_key for active tasks and consolidate legacy duplicates (#02)
+        # Two-phase canonical idempotency_key migration safe even when uq_active_download_idem already exists (#02, P1-03)
         from app.services.matcher import build_norm_key, extract_version_tag
 
         active_rows = (
@@ -80,7 +80,11 @@ async def init_db() -> None:
                 )
             )
         ).fetchall()
+
         seen_active_keys: dict[str, int] = {}
+        to_supersede: list[tuple[int, int, str]] = []
+        to_update_keeper: list[tuple[int, str, str]] = []
+
         for row in active_rows:
             tid, title, artist, vtag, qual, allow_fb, src, sid, old_key = row
             ver = extract_version_tag(title or "", vtag or "")
@@ -88,21 +92,34 @@ async def init_db() -> None:
             eff_q = qual or "auto"
             canon_key = f"{nk}|{eff_q}|fb" if bool(allow_fb) else f"{nk}|{eff_q}|strict|{src}:{sid}"
             if canon_key in seen_active_keys:
-                keeper_id = seen_active_keys[canon_key]
-                await conn.execute(
-                    text(
-                        "UPDATE download_tasks SET status = 'superseded', stage = '已被同任务合并', "
-                        "message = :msg, idempotency_key = :sup_key WHERE id = :tid"
-                    ),
-                    {"msg": f"升级去重：已合并至活动任务 #{keeper_id}", "sup_key": f"{canon_key}#sup{tid}", "tid": tid},
-                )
+                to_supersede.append((tid, seen_active_keys[canon_key], canon_key))
             else:
                 seen_active_keys[canon_key] = tid
-                if old_key != canon_key:
-                    await conn.execute(
-                        text("UPDATE download_tasks SET idempotency_key = :k WHERE id = :tid"),
-                        {"k": canon_key, "tid": tid},
-                    )
+                if (old_key or "") != canon_key:
+                    to_update_keeper.append((tid, old_key or "", canon_key))
+
+        # Phase 1: Move superseded duplicates OUT of the active partial unique index FIRST
+        for tid, keeper_id, canon_key in to_supersede:
+            await conn.execute(
+                text(
+                    "UPDATE download_tasks SET status = 'superseded', stage = '已被同任务合并', "
+                    "message = :msg, idempotency_key = :sup_key WHERE id = :tid"
+                ),
+                {"msg": f"升级去重：已合并至活动任务 #{keeper_id}", "sup_key": f"{canon_key}#sup{tid}", "tid": tid},
+            )
+
+        # Phase 2: Use temporary unique keys if multiple keepers need updates, then apply final canonical keys
+        if to_update_keeper:
+            for tid, _, canon_key in to_update_keeper:
+                await conn.execute(
+                    text("UPDATE download_tasks SET idempotency_key = :tmp_k WHERE id = :tid"),
+                    {"tmp_k": f"__mig__{tid}__{canon_key[:180]}", "tid": tid},
+                )
+            for tid, _, canon_key in to_update_keeper:
+                await conn.execute(
+                    text("UPDATE download_tasks SET idempotency_key = :k WHERE id = :tid"),
+                    {"k": canon_key, "tid": tid},
+                )
 
         await conn.execute(
             text(

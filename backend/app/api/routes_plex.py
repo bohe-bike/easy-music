@@ -64,7 +64,10 @@ async def get_plex_config():
 
 @router.put("/config", dependencies=[Depends(require_auth)])
 async def update_plex_config(payload: PlexConfigUpdateRequest):
-    cfg = await save_plex_config(payload.model_dump(exclude_none=True))
+    try:
+        cfg = await save_plex_config(payload.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {
         "config": _serialize_config(cfg),
         "status": get_plex_sync_status(),

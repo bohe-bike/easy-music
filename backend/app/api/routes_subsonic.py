@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import mimetypes
 import random
 import re
@@ -12,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 import httpx
 from fastapi import APIRouter, Request
@@ -20,7 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mutagen import File as MutagenFile
 from sqlalchemy import desc, select
 
-from app.core.auth import get_setting_value
+from app.core.auth import get_setting_value, set_setting_value
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.network import create_http_client
@@ -169,15 +170,43 @@ def _subsonic_error(code: int, message: str, fmt: str = "xml", callback: str = "
 
 
 # -------------------- Subsonic Auth & Parameter Parsing --------------------
+PENDING_FAV_KEY = "subsonic.pending_favorite_keys"
+
+
+async def _load_pending_fav_keys(session) -> set[str]:
+    raw = await get_setting_value(session, PENDING_FAV_KEY, "[]")
+    try:
+        vals = json.loads(raw or "[]")
+        return {str(v) for v in vals if v} if isinstance(vals, list) else set()
+    except Exception:
+        return set()
+
+
+async def _save_pending_fav_keys(session, keys: set[str]) -> None:
+    await set_setting_value(session, PENDING_FAV_KEY, json.dumps(sorted(keys), ensure_ascii=False))
+
+
+async def _find_local_track_for_rec(session, rec: DailyRecommendation) -> Optional[LibraryTrack]:
+    if not rec or not rec.norm_key:
+        return None
+    return (
+        await session.execute(
+            select(LibraryTrack).where(
+                LibraryTrack.norm_key == rec.norm_key,
+                LibraryTrack.is_offline == False,  # noqa: E712
+            )
+        )
+    ).scalars().first()
+
+
 async def get_subsonic_config() -> dict[str, Any]:
+    """Subsonic is disabled by default on fresh installs and has no hardcoded fallback credentials (P1-04)."""
     async with AsyncSessionLocal() as session:
-        enabled_raw = await get_setting_value(session, "subsonic.enabled", "true")
-        username = (await get_setting_value(session, "subsonic.username", "easymusic")).strip() or "easymusic"
-        password = await get_setting_value(session, "subsonic.password", "easymusic")
-        if password == "":
-            password = "easymusic"
+        enabled_raw = await get_setting_value(session, "subsonic.enabled", "false")
+        username = (await get_setting_value(session, "subsonic.username", "")).strip()
+        password = await get_setting_value(session, "subsonic.password", "")
     return {
-        "enabled": enabled_raw.lower() != "false",
+        "enabled": enabled_raw.lower() == "true",
         "username": username,
         "password": password,
     }
@@ -218,6 +247,8 @@ async def _authenticate(params: dict[str, list[str]]) -> tuple[Optional[str], Op
     cfg = await get_subsonic_config()
     if not cfg["enabled"]:
         return None, (50, "Subsonic API is disabled in Easy Music settings")
+    if not cfg["username"] or not cfg["password"]:
+        return None, (50, "Subsonic credentials are not configured")
 
     u = _p_one(params, "u")
     p = _p_one(params, "p")
@@ -296,6 +327,7 @@ def _rec_to_subsonic(
     r: DailyRecommendation,
     local_match: Optional[LibraryTrack] = None,
     today: str = "",
+    pending_fav_keys: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     artist = (r.artist or "未知歌手").strip()
     album = f"今日每日推荐 ({today})" if today else "今日每日推荐"
@@ -329,7 +361,8 @@ def _rec_to_subsonic(
             item["starred"] = _iso_utc(local_match.updated_at or local_match.created_at)
         return item
 
-    return {
+    # Unresolved online recommendation: omit unverified container format, bitrate & fabricated file size (P1-06)
+    item = {
         "id": f"rec-{r.id}",
         "parent": "al-daily",
         "isDir": False,
@@ -339,12 +372,8 @@ def _rec_to_subsonic(
         "track": max(1, int(r.position or 1)),
         "discNumber": 1,
         "coverArt": f"rec-{r.id}",
-        "size": max(1024 * 1024, int(((r.duration_ms or 240000) / 1000) * 40000)),
-        "contentType": "audio/mpeg",
-        "suffix": "mp3",
         "duration": max(0, int((r.duration_ms or 0) // 1000)),
-        "bitRate": 320,
-        "path": f"DailyRecommend/{artist} - {r.title}.mp3",
+        "path": f"DailyRecommend/{artist} - {r.title}",
         "isVideo": False,
         "created": _iso_utc(r.created_at),
         "albumId": "al-daily",
@@ -352,6 +381,9 @@ def _rec_to_subsonic(
         "type": "music",
         "mediaType": "song",
     }
+    if pending_fav_keys and r.norm_key and r.norm_key in pending_fav_keys:
+        item["starred"] = _iso_utc(r.created_at)
+    return item
 
 
 async def _load_online_library_tracks() -> list[LibraryTrack]:
@@ -684,36 +716,63 @@ def _strip_lrc_timestamps(lrc_text: str) -> str:
 
 # -------------------- Local & Online Audio Streaming --------------------
 def _stream_local_file(file_path: Path, request: Request, as_download: bool = False) -> Response:
+    """Stream or download local audio with RFC 5987 Unicode Content-Disposition and strict RFC 7233 Range (P1-05)."""
     if not file_path.exists():
         return Response(status_code=404, content="Audio file not found")
 
     file_size = file_path.stat().st_size
     _, mime = _guess_audio_mime(file_path.suffix)
 
-    range_header = request.headers.get("range")
+    range_header = (request.headers.get("range") or "").strip()
     start = 0
-    end = file_size - 1
+    end = max(0, file_size - 1)
     status_code = 200
     headers = {"Accept-Ranges": "bytes", "Content-Type": mime}
     if as_download:
-        headers["Content-Disposition"] = f'attachment; filename="{file_path.name}"'
+        ascii_fallback = (
+            file_path.name.encode("ascii", "ignore").decode("ascii").replace('"', "").replace("\\", "").strip()
+            or f"audio{file_path.suffix}"
+        )
+        utf8_name = quote(file_path.name, safe="")
+        headers["Content-Disposition"] = f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_name}"
 
-    if range_header and range_header.startswith("bytes="):
-        parts = range_header.replace("bytes=", "").split("-")
+    if range_header and range_header.lower().startswith("bytes="):
+        if file_size <= 0:
+            return Response(status_code=416, headers={"Content-Range": "bytes */0"})
+        spec = range_header[6:].split(",", 1)[0].strip()
+        if "-" not in spec:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        start_s, end_s = spec.split("-", 1)
+        start_s, end_s = start_s.strip(), end_s.strip()
         try:
-            start = int(parts[0]) if parts[0] else 0
-            end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
+            if start_s == "":
+                # Suffix byte range: bytes=-N -> last N bytes
+                suffix_len = int(end_s)
+                if suffix_len <= 0:
+                    return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+                start = max(0, file_size - suffix_len)
+                end = file_size - 1
+            elif end_s == "":
+                start = int(start_s)
+                end = file_size - 1
+            else:
+                start = int(start_s)
+                end = int(end_s)
         except ValueError:
-            start, end = 0, file_size - 1
-        start = max(0, min(start, file_size - 1))
-        end = max(start, min(end, file_size - 1))
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+        if start < 0 or start >= file_size or end < start:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        end = min(end, file_size - 1)
         status_code = 206
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
-    content_length = end - start + 1
+    content_length = (end - start + 1) if file_size > 0 else 0
     headers["Content-Length"] = str(content_length)
 
     def _file_iter():
+        if content_length <= 0:
+            return
         with open(file_path, "rb") as f:
             f.seek(start)
             remaining = content_length
@@ -1093,37 +1152,63 @@ async def subsonic_dispatch(endpoint: str, request: Request):
             callback=callback,
         )
 
-    # ---------- Star / Unstar (Local favorite + Auto-download Daily Recommend on star) ----------
+    # ---------- Star / Unstar (Local favorite + Auto-download Daily Recommend on star, P1-06) ----------
     if op in ("star", "unstar"):
         ids = _p_all(params, "id") + _p_all(params, "albumId") + _p_all(params, "artistId")
         is_star = op == "star"
+        enqueue_reqs: list[DownloadCreateRequest] = []
         async with AsyncSessionLocal() as session:
+            pending_favs = await _load_pending_fav_keys(session)
+            pending_changed = False
             for item_id in ids:
                 if item_id.startswith("tr-"):
                     tid = _safe_int(item_id[3:], -1)
                     tr = await session.get(LibraryTrack, tid)
                     if tr:
                         tr.is_favorite = is_star
-                elif item_id.startswith("rec-") and is_star:
+                elif item_id.startswith("rec-"):
                     rid = _safe_int(item_id[4:], -1)
                     rec = await session.get(DailyRecommendation, rid)
-                    if rec:
-                        try:
-                            await download_manager.enqueue(
-                                DownloadCreateRequest(
-                                    source=rec.source,
-                                    song_id=rec.song_id,
-                                    title=rec.title,
-                                    artist=rec.artist,
-                                    album=rec.album,
-                                    album_id=rec.album_id,
-                                    cover_url=rec.cover_url,
-                                    duration_ms=rec.duration_ms,
-                                )
+                    if not rec:
+                        continue
+                    local_match = await _find_local_track_for_rec(session, rec)
+                    if local_match:
+                        # Already in local library: toggle favorite ONLY, never trigger duplicate download!
+                        local_match.is_favorite = is_star
+                        if rec.norm_key and rec.norm_key in pending_favs:
+                            pending_favs.discard(rec.norm_key)
+                            pending_changed = True
+                    elif is_star:
+                        if rec.norm_key:
+                            pending_favs.add(rec.norm_key)
+                            pending_changed = True
+                        enqueue_reqs.append(
+                            DownloadCreateRequest(
+                                source=rec.source,
+                                song_id=rec.song_id,
+                                title=rec.title,
+                                artist=rec.artist,
+                                album=rec.album,
+                                album_id=rec.album_id,
+                                cover_url=rec.cover_url,
+                                duration_ms=rec.duration_ms,
+                                extra={"origin_source": rec.source, "origin_song_id": rec.song_id, "auto_favorite": True},
                             )
-                        except Exception:
-                            pass
+                        )
+                    else:
+                        # Unstar on not-yet-downloaded recommendation: revoke pending favorite intent
+                        if rec.norm_key and rec.norm_key in pending_favs:
+                            pending_favs.discard(rec.norm_key)
+                            pending_changed = True
+            if pending_changed:
+                await _save_pending_fav_keys(session, pending_favs)
             await session.commit()
+
+        for req in enqueue_reqs:
+            try:
+                await download_manager.enqueue(req)
+            except Exception as exc:
+                return _subsonic_error(0, f"Failed to enqueue download: {exc}", fmt=fmt, callback=callback)
         return _subsonic_response({}, fmt=fmt, callback=callback)
 
     # ---------- Playlists (Daily Recommend + Favorites + Recently Added) ----------
@@ -1184,7 +1269,12 @@ async def subsonic_dispatch(endpoint: str, request: Request):
         pid = _p_one(params, "id")
         if pid == "pl-daily":
             today, recs, local_map = await _load_daily_recs()
-            entries = [_rec_to_subsonic(r, local_map.get(r.norm_key), today=today) for r in recs]
+            async with AsyncSessionLocal() as session:
+                pending_favs = await _load_pending_fav_keys(session)
+            entries = [
+                _rec_to_subsonic(r, local_map.get(r.norm_key), today=today, pending_fav_keys=pending_favs)
+                for r in recs
+            ]
             return _subsonic_response(
                 {
                     "playlist": {
@@ -1249,10 +1339,19 @@ async def subsonic_dispatch(endpoint: str, request: Request):
             rid = _safe_int(item_id[4:], -1)
             async with AsyncSessionLocal() as session:
                 rec = await session.get(DailyRecommendation, rid)
+                local_match = await _find_local_track_for_rec(session, rec) if rec else None
+                pending_favs = await _load_pending_fav_keys(session)
             if not rec:
                 return _subsonic_error(70, "Song not found", fmt=fmt, callback=callback)
             return _subsonic_response(
-                {"song": _rec_to_subsonic(rec, today=rec.batch_date or current_recommend_date())},
+                {
+                    "song": _rec_to_subsonic(
+                        rec,
+                        local_match=local_match,
+                        today=rec.batch_date or current_recommend_date(),
+                        pending_fav_keys=pending_favs,
+                    )
+                },
                 fmt=fmt,
                 callback=callback,
             )

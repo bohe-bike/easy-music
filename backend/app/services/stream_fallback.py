@@ -14,26 +14,41 @@ from app.services.matcher import (
 
 _CACHE_TTL_SEC = 600.0
 _CACHE_MAX_SIZE = 256
-_stream_cache: dict[tuple, tuple[float, StreamResult]] = {}
+# Store both StreamResult and optional fallback TrackItem so cache hits preserve alt track metadata (P1-07)
+_stream_cache: dict[tuple, tuple[float, StreamResult, Optional[TrackItem]]] = {}
 
 
-def _cache_get(key: tuple) -> Optional[StreamResult]:
+def _is_cached_stream_still_valid(stream: StreamResult, orig_source: str) -> bool:
+    resolved_src = (stream.resolved_source or orig_source or "").strip()
+    if not resolved_src:
+        return False
+    if not registry.is_enabled(resolved_src):
+        return False
+    if resolved_src == "qqvip" and not registry.qqvip.has_valid_cookie():
+        return False
+    return True
+
+
+def _cache_get(key: tuple, orig_source: str) -> Optional[tuple[StreamResult, Optional[TrackItem]]]:
     entry = _stream_cache.get(key)
     if not entry:
         return None
-    ts, val = entry
+    ts, val, alt_track = entry
     if time.monotonic() - ts > _CACHE_TTL_SEC:
         _stream_cache.pop(key, None)
         return None
-    return val
+    if not _is_cached_stream_still_valid(val, orig_source):
+        _stream_cache.pop(key, None)
+        return None
+    return val, alt_track
 
 
-def _cache_set(key: tuple, val: StreamResult) -> None:
+def _cache_set(key: tuple, val: StreamResult, alt_track: Optional[TrackItem] = None) -> None:
     if len(_stream_cache) >= _CACHE_MAX_SIZE:
         # Evict oldest entry
         oldest = min(_stream_cache.items(), key=lambda kv: kv[1][0])[0]
         _stream_cache.pop(oldest, None)
-    _stream_cache[key] = (time.monotonic(), val)
+    _stream_cache[key] = (time.monotonic(), val, alt_track)
 
 
 def clear_stream_cache() -> None:
@@ -89,9 +104,9 @@ async def resolve_cross_source_stream(
         skip_primary,
     )
     if use_cache:
-        cached = _cache_get(cache_key)
+        cached = _cache_get(cache_key, source)
         if cached is not None:
-            return cached, None
+            return cached
 
     primary_stream: Optional[StreamResult] = None
     if not skip_primary:
@@ -104,7 +119,7 @@ async def resolve_cross_source_stream(
 
         if primary_stream and primary_stream.url and not primary_stream.is_trial:
             if use_cache:
-                _cache_set(cache_key, primary_stream)
+                _cache_set(cache_key, primary_stream, None)
             return primary_stream, None
 
     if not title.strip():
@@ -157,9 +172,9 @@ async def resolve_cross_source_stream(
                     continue
                 if alt_stream and alt_stream.url and not alt_stream.is_trial:
                     if use_cache:
-                        _cache_set(cache_key, alt_stream)
+                        _cache_set(cache_key, alt_stream, cand.track)
                     return alt_stream, cand.track
 
     if primary_stream and primary_stream.url and use_cache:
-        _cache_set(cache_key, primary_stream)
+        _cache_set(cache_key, primary_stream, None)
     return primary_stream, None

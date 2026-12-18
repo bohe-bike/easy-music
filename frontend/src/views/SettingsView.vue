@@ -464,19 +464,21 @@
           <span class="block text-xs" style="color: var(--text-secondary)">用户名</span>
           <input
             v-model="form.subsonic_username"
-            placeholder="easymusic"
+            placeholder="请设置专用用户名"
             class="em-input w-full px-3 py-2 rounded-lg text-xs outline-none"
             style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
           />
         </div>
 
         <div class="space-y-1">
-          <span class="block text-xs" style="color: var(--text-secondary)">连接密码（建议公网修改为强密码）</span>
+          <span class="block text-xs" style="color: var(--text-secondary)">
+            连接密码 {{ form.subsonic_has_password ? "(已配置，留空不修改)" : "(启用前必填)" }}
+          </span>
           <div class="flex gap-1.5">
             <input
               v-model="form.subsonic_password"
               :type="showSubsonicPassword ? 'text' : 'password'"
-              placeholder="easymusic"
+              :placeholder="form.subsonic_has_password ? '已配置（输入新密码可覆盖）' : '请设置专用强密码'"
               class="em-input flex-1 min-w-0 px-3 py-2 rounded-lg text-xs outline-none"
               style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
             />
@@ -490,6 +492,9 @@
               <Eye v-else class="w-3.5 h-3.5" />
             </button>
           </div>
+          <p v-if="form.subsonic_using_default_password" class="text-[11px]" style="color: var(--amber)">
+            检测到正在使用旧版预设密码，请尽快修改为专用强密码！
+          </p>
         </div>
       </div>
 
@@ -759,9 +764,11 @@ const form = reactive({
   overseas_proxy_mode: "inherit",
   overseas_proxy: "",
   auth_enabled: false,
-  subsonic_enabled: true,
-  subsonic_username: "easymusic",
-  subsonic_password: "easymusic",
+  subsonic_enabled: false,
+  subsonic_username: "",
+  subsonic_password: "",
+  subsonic_has_password: false,
+  subsonic_using_default_password: false,
 });
 const newPassword = ref("");
 const showSubsonicPassword = ref(false);
@@ -944,9 +951,11 @@ async function loadSettings() {
   form.overseas_proxy_mode = res.overseas_proxy_mode || "inherit";
   form.overseas_proxy = res.overseas_proxy || "";
   form.auth_enabled = res.auth_enabled;
-  form.subsonic_enabled = res.subsonic_enabled !== false;
-  form.subsonic_username = res.subsonic_username || "easymusic";
-  form.subsonic_password = res.subsonic_password || "easymusic";
+  form.subsonic_enabled = Boolean(res.subsonic_enabled);
+  form.subsonic_username = res.subsonic_username || "";
+  form.subsonic_password = "";
+  form.subsonic_has_password = Boolean(res.subsonic_has_password);
+  form.subsonic_using_default_password = Boolean(res.subsonic_using_default_password);
 }
 
 async function copySubsonicUrl() {
@@ -961,19 +970,26 @@ async function copySubsonicUrl() {
 async function saveSubsonic() {
   const uname = form.subsonic_username.trim();
   const pw = form.subsonic_password;
-  if (!uname || !pw) {
-    app.notify("Subsonic 用户名和密码不能为空", "warning");
+  if (form.subsonic_enabled && (!uname || (!pw && !form.subsonic_has_password))) {
+    app.notify("启用 Subsonic 接口前请先填写专用用户名和密码", "warning");
     return;
   }
-  const res = await api.put("/api/settings", {
+  const payload: Record<string, any> = {
     subsonic_enabled: form.subsonic_enabled,
-    subsonic_username: uname,
-    subsonic_password: pw,
-  });
-  form.subsonic_enabled = res.subsonic_enabled !== false;
-  form.subsonic_username = res.subsonic_username || uname;
-  form.subsonic_password = res.subsonic_password || pw;
-  app.notify("Subsonic 客户端接入配置已保存", "success");
+  };
+  if (uname) payload.subsonic_username = uname;
+  if (pw) payload.subsonic_password = pw;
+  try {
+    const res = await api.put("/api/settings", payload);
+    form.subsonic_enabled = Boolean(res.subsonic_enabled);
+    form.subsonic_username = res.subsonic_username || uname;
+    form.subsonic_password = "";
+    form.subsonic_has_password = Boolean(res.subsonic_has_password);
+    form.subsonic_using_default_password = Boolean(res.subsonic_using_default_password);
+    app.notify("Subsonic 客户端接入配置已保存", "success");
+  } catch (e: any) {
+    app.notify(e?.message || "保存 Subsonic 配置失败", "error");
+  }
 }
 
 function applyPlexPayload(data: any) {
@@ -1053,7 +1069,7 @@ async function testPlex() {
   }
 }
 
-async function savePlexConfig() {
+async function savePlexConfig(): Promise<boolean> {
   const payload: Record<string, any> = {
     enabled: plexForm.enabled,
     url: plexForm.url.trim(),
@@ -1072,15 +1088,18 @@ async function savePlexConfig() {
     const res = await api.put("/api/plex/config", payload);
     applyPlexPayload(res);
     app.notify("Plex 同步配置已保存", "success");
+    return true;
   } catch (e: any) {
     app.notify(e?.message || "保存 Plex 配置失败", "error");
+    return false;
   }
 }
 
 async function triggerPlexSync() {
   try {
-    // Auto-save draft changes first so user doesn't have to click two buttons
-    await savePlexConfig();
+    // Abort sync immediately if saving draft config fails (P0-01)
+    const saved = await savePlexConfig();
+    if (!saved) return;
     const res = await api.post("/api/plex/sync");
     if (res.status) Object.assign(plexStatus, res.status);
     plexStatus.running = true;

@@ -83,6 +83,9 @@ async def auth_logout(request: Request, response: Response):
 async def get_settings():
     proxy_info = await get_overseas_proxy_info()
     async with AsyncSessionLocal() as session:
+        sub_enabled = (await get_setting_value(session, "subsonic.enabled", "false")).lower() == "true"
+        sub_user = (await get_setting_value(session, "subsonic.username", "")).strip()
+        sub_pw = await get_setting_value(session, "subsonic.password", "")
         return {
             "default_quality": await get_setting_value(session, "download.default_quality", "auto"),
             "concurrency": int(await get_setting_value(session, "download.concurrency", "3") or "3"),
@@ -97,9 +100,10 @@ async def get_settings():
             "overseas_proxy_mode": proxy_info["mode"],
             "overseas_proxy": proxy_info["masked_url"],
             "auth_enabled": await is_auth_enabled(),
-            "subsonic_enabled": (await get_setting_value(session, "subsonic.enabled", "true")).lower() != "false",
-            "subsonic_username": (await get_setting_value(session, "subsonic.username", "easymusic")).strip() or "easymusic",
-            "subsonic_password": (await get_setting_value(session, "subsonic.password", "easymusic")) or "easymusic",
+            "subsonic_enabled": sub_enabled,
+            "subsonic_username": sub_user,
+            "subsonic_has_password": bool(sub_pw),
+            "subsonic_using_default_password": sub_pw == "easymusic",
             "version": settings.app_version,
             "directories": check_directories(),
         }
@@ -108,6 +112,14 @@ async def get_settings():
 @router.put("/settings", dependencies=[Depends(require_auth)])
 async def update_settings(payload: SettingsUpdateRequest):
     async with AsyncSessionLocal() as session:
+        # Validate dedicated credentials before enabling Subsonic API (P1-04)
+        cur_sub_user = (await get_setting_value(session, "subsonic.username", "")).strip()
+        cur_sub_pw = await get_setting_value(session, "subsonic.password", "")
+        eff_sub_user = (payload.subsonic_username.strip() if payload.subsonic_username is not None else cur_sub_user)
+        eff_sub_pw = (payload.subsonic_password if (payload.subsonic_password is not None and payload.subsonic_password != "") else cur_sub_pw)
+        if payload.subsonic_enabled is True and (not eff_sub_user or not eff_sub_pw):
+            raise HTTPException(status_code=400, detail="启用 Subsonic 接口前请先设置专用用户名和密码")
+
         mapping = {
             "download.default_quality": payload.default_quality,
             "download.concurrency": str(payload.concurrency) if payload.concurrency is not None else None,
@@ -121,7 +133,7 @@ async def update_settings(payload: SettingsUpdateRequest):
             "ui.theme": payload.theme,
             "overseas.proxy_mode": payload.overseas_proxy_mode,
             "subsonic.enabled": ("true" if payload.subsonic_enabled else "false") if payload.subsonic_enabled is not None else None,
-            "subsonic.username": payload.subsonic_username.strip() if payload.subsonic_username and payload.subsonic_username.strip() else None,
+            "subsonic.username": payload.subsonic_username.strip() if payload.subsonic_username is not None and payload.subsonic_username.strip() else None,
             "subsonic.password": payload.subsonic_password if payload.subsonic_password is not None and payload.subsonic_password != "" else None,
         }
         if payload.overseas_proxy is not None:
@@ -134,6 +146,11 @@ async def update_settings(payload: SettingsUpdateRequest):
         for k, v in mapping.items():
             if v is not None:
                 await set_setting_value(session, k, v)
+
+    if payload.overseas_proxy_mode is not None or payload.overseas_proxy is not None:
+        from app.services.stream_fallback import clear_stream_cache
+
+        clear_stream_cache()
 
     if payload.auth_enabled is not None or payload.auth_password is not None:
         try:
@@ -163,6 +180,9 @@ async def update_source(name: str, payload: SourceUpdateRequest):
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    from app.services.stream_fallback import clear_stream_cache
+
+    clear_stream_cache()
     return {"sources": await registry.get_sources_summary()}
 
 
@@ -199,6 +219,9 @@ async def check_source_qr(name: str, key: str = ""):
         res = await p.check_qr_login(key=key)
         if res.get("status") == "confirmed" and res.get("cookie"):
             await registry.update_source(name, cookie=res["cookie"])
+            from app.services.stream_fallback import clear_stream_cache
+
+            clear_stream_cache()
             asyncio.create_task(registry.run_health_check(name))
         return res
     except Exception as exc:

@@ -1366,6 +1366,21 @@ class DownloadManager:
                             origin_song_id=task.resolved_song_id or task.song_id,
                             session=session,
                         )
+                        # Apply pending Subsonic star intent if user starred this recommendation before download finished (P1-06)
+                        if lib_track and lib_track.norm_key:
+                            from app.core.auth import set_setting_value
+
+                            raw_pf = await get_setting_value(session, "subsonic.pending_favorite_keys", "[]")
+                            try:
+                                pf_set = set(json.loads(raw_pf or "[]"))
+                            except Exception:
+                                pf_set = set()
+                            if lib_track.norm_key in pf_set:
+                                lib_track.is_favorite = True
+                                pf_set.discard(lib_track.norm_key)
+                                await set_setting_value(
+                                    session, "subsonic.pending_favorite_keys", json.dumps(sorted(pf_set), ensure_ascii=False)
+                                )
 
                         rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
                         task.file_path = rel_path

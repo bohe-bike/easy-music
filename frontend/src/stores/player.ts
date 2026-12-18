@@ -60,11 +60,23 @@ export const usePlayerStore = defineStore("player", () => {
   const showQueue = ref(false);
 
   const MAX_CONSECUTIVE_ERRORS = 3;
+  const WARM_TTL_MS = 480_000; // 8 min (< backend 600s TTL) so long tracks re-warm cleanly (P2-11)
+  const MAX_WARM_ATTEMPTS = 2;
   let consecutiveErrors = 0;
   let errorSkipTimer: number | undefined;
   let pendingShuffleNext: number | null = null;
-  let lastWarmedKey = "";
+  let playbackRequestId = 0;
+  let warmState: {
+    key: string;
+    status: "idle" | "in_flight" | "succeeded" | "failed";
+    succeededAt: number;
+    attempts: number;
+  } = { key: "", status: "idle", succeededAt: 0, attempts: 0 };
   let lastPositionSyncMs = 0;
+
+  function resetWarmState() {
+    warmState = { key: "", status: "idle", succeededAt: 0, attempts: 0 };
+  }
 
   audio.volume = volume.value;
 
@@ -147,7 +159,7 @@ export const usePlayerStore = defineStore("player", () => {
     return (currentIndex.value + 1) % queue.value.length;
   }
 
-  function warmUpNextTrack() {
+  function warmUpNextTrack(nearEnd = false) {
     if (mode.value === "repeat_one" || queue.value.length <= 1) return;
     const cur = currentTrack.value;
     const nextIdx = resolveNextIndex(false);
@@ -155,8 +167,21 @@ export const usePlayerStore = defineStore("player", () => {
     const nxt = queue.value[nextIdx];
     if (!nxt || nxt.local_id || !nxt.song_id) return;
     const key = `${cur.uid}->${nxt.uid}`;
-    if (key === lastWarmedKey) return;
-    lastWarmedKey = key;
+
+    if (warmState.key !== key) {
+      warmState = { key, status: "idle", succeededAt: 0, attempts: 0 };
+    }
+    if (warmState.status === "in_flight") return;
+    if (warmState.status === "succeeded") {
+      if (Date.now() - warmState.succeededAt < WARM_TTL_MS) return;
+      // Expired on a long track -> allow fresh pre-warm near end
+      warmState.attempts = 0;
+    } else if (warmState.status === "failed") {
+      if (!nearEnd || warmState.attempts >= MAX_WARM_ATTEMPTS) return;
+    }
+
+    warmState.status = "in_flight";
+    warmState.attempts += 1;
 
     const qs = new URLSearchParams({
       quality: nxt.quality || "320k",
@@ -166,7 +191,21 @@ export const usePlayerStore = defineStore("player", () => {
       duration_ms: String(nxt.duration_ms || 0),
       version_tag: nxt.version_tag || "",
     });
-    api.post(`/api/stream/${nxt.source || "kw"}/${nxt.song_id}/warm?${qs.toString()}`).catch(() => {});
+    api
+      .post(`/api/stream/${nxt.source || "kw"}/${nxt.song_id}/warm?${qs.toString()}`)
+      .then((res: any) => {
+        if (warmState.key !== key) return;
+        if (res && res.ok !== false) {
+          warmState.status = "succeeded";
+          warmState.succeededAt = Date.now();
+        } else {
+          warmState.status = "failed";
+        }
+      })
+      .catch(() => {
+        if (warmState.key !== key) return;
+        warmState.status = "failed";
+      });
   }
 
   const currentTrack = computed<PlayableTrack | null>(() =>
@@ -215,7 +254,7 @@ export const usePlayerStore = defineStore("player", () => {
     return api.withTokenQuery(`/api/stream/${tr.source || "kw"}/${tr.song_id}?${qs.toString()}`);
   }
 
-  async function loadLyrics(tr: PlayableTrack) {
+  async function loadLyrics(tr: PlayableTrack, reqId: number) {
     lyricLines.value = [];
     lyricLoading.value = true;
     try {
@@ -232,16 +271,21 @@ export const usePlayerStore = defineStore("player", () => {
         });
         res = await api.get(`/api/lyric/${tr.source || "kw"}/${tr.song_id}?${qs.toString()}`);
       }
+      if (reqId !== playbackRequestId) return;
       lyricLines.value = parseLrc(res.lyric || "");
     } catch {
+      if (reqId !== playbackRequestId) return;
       lyricLines.value = [];
     } finally {
-      lyricLoading.value = false;
+      if (reqId === playbackRequestId) {
+        lyricLoading.value = false;
+      }
     }
   }
 
   async function playAt(index: number, isAutoSkip = false) {
     if (index < 0 || index >= queue.value.length) return;
+    const reqId = ++playbackRequestId;
     if (errorSkipTimer !== undefined) {
       window.clearTimeout(errorSkipTimer);
       errorSkipTimer = undefined;
@@ -250,7 +294,7 @@ export const usePlayerStore = defineStore("player", () => {
       consecutiveErrors = 0;
     }
     pendingShuffleNext = null;
-    lastWarmedKey = "";
+    resetWarmState();
     currentIndex.value = index;
     const tr = queue.value[index];
     errorMsg.value = "";
@@ -262,13 +306,15 @@ export const usePlayerStore = defineStore("player", () => {
     // Keep src assignment + play() synchronous for iOS/Android background continuation
     audio.src = buildAudioUrl(tr);
     const playPromise = audio.play();
-    loadLyrics(tr);
+    loadLyrics(tr, reqId);
     try {
       await playPromise;
+      if (reqId !== playbackRequestId) return;
       playing.value = true;
       updateMediaSessionPlaybackState("playing");
-      warmUpNextTrack();
+      warmUpNextTrack(false);
     } catch (e: any) {
+      if (reqId !== playbackRequestId) return;
       playing.value = false;
       updateMediaSessionPlaybackState("paused");
       errorMsg.value = e?.message || "无法播放当前音频";
@@ -291,9 +337,9 @@ export const usePlayerStore = defineStore("player", () => {
     const insertIdx = Math.max(0, currentIndex.value + 1);
     queue.value.splice(insertIdx, 0, tr);
     pendingShuffleNext = null;
-    lastWarmedKey = "";
+    resetWarmState();
     persistState();
-    if (playing.value) warmUpNextTrack();
+    if (playing.value) warmUpNextTrack(false);
   }
 
   function appendToQueue(tr: PlayableTrack) {
@@ -355,19 +401,20 @@ export const usePlayerStore = defineStore("player", () => {
     const order: Array<"sequence" | "shuffle" | "repeat_one"> = ["sequence", "shuffle", "repeat_one"];
     mode.value = order[(order.indexOf(mode.value) + 1) % order.length];
     pendingShuffleNext = null;
-    lastWarmedKey = "";
-    if (playing.value) warmUpNextTrack();
+    resetWarmState();
+    if (playing.value) warmUpNextTrack(false);
   }
 
   function removeFromQueue(idx: number) {
     if (idx < 0 || idx >= queue.value.length) return;
     queue.value.splice(idx, 1);
     pendingShuffleNext = null;
-    lastWarmedKey = "";
+    resetWarmState();
     if (idx < currentIndex.value) currentIndex.value--;
     else if (idx === currentIndex.value) {
       if (queue.value.length) playAt(Math.min(idx, queue.value.length - 1));
       else {
+        playbackRequestId += 1;
         if (errorSkipTimer !== undefined) {
           window.clearTimeout(errorSkipTimer);
           errorSkipTimer = undefined;
@@ -375,6 +422,9 @@ export const usePlayerStore = defineStore("player", () => {
         audio.pause();
         playing.value = false;
         currentIndex.value = -1;
+        lyricLines.value = [];
+        lyricLoading.value = false;
+        errorMsg.value = "";
         updateMediaSessionMetadata(null);
         updateMediaSessionPlaybackState("none");
       }
@@ -385,9 +435,9 @@ export const usePlayerStore = defineStore("player", () => {
   audio.addEventListener("timeupdate", () => {
     currentTime.value = audio.currentTime;
     updateMediaSessionPosition(false);
-    // Re-trigger pre-warm near track end (covers long tracks >10m or if initial warm failed)
+    // Re-trigger pre-warm near track end (covers long tracks >8m or if initial warm failed, P2-11)
     if (isFinite(audio.duration) && audio.duration > 30 && audio.duration - audio.currentTime <= 25) {
-      warmUpNextTrack();
+      warmUpNextTrack(true);
     }
   });
   audio.addEventListener("loadedmetadata", () => {
