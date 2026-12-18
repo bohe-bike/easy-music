@@ -297,11 +297,38 @@ def _rec_to_subsonic(
     local_match: Optional[LibraryTrack] = None,
     today: str = "",
 ) -> dict[str, Any]:
-    if local_match:
-        return _track_to_subsonic(local_match)
-
     artist = (r.artist or "未知歌手").strip()
     album = f"今日每日推荐 ({today})" if today else "今日每日推荐"
+    if local_match:
+        ext = local_match.audio_format or Path(local_match.rel_path).suffix
+        suffix, content_type = _guess_audio_mime(ext)
+        item: dict[str, Any] = {
+            "id": f"rec-{r.id}",
+            "parent": "al-daily",
+            "isDir": False,
+            "title": local_match.title or r.title,
+            "album": album,
+            "artist": local_match.artist or artist,
+            "track": max(1, int(r.position or 1)),
+            "discNumber": 1,
+            "coverArt": f"tr-{local_match.id}" if local_match.has_cover else f"rec-{r.id}",
+            "size": int(local_match.file_size or 0),
+            "contentType": content_type,
+            "suffix": suffix,
+            "duration": max(0, int((local_match.duration_ms or r.duration_ms or 0) // 1000)),
+            "bitRate": int(local_match.bitrate_kbps or (1000 if suffix == "flac" else 320)),
+            "path": f"DailyRecommend/{artist} - {r.title}.{suffix}",
+            "isVideo": False,
+            "created": _iso_utc(r.created_at),
+            "albumId": "al-daily",
+            "artistId": _artist_id(local_match.artist or artist),
+            "type": "music",
+            "mediaType": "song",
+        }
+        if local_match.is_favorite:
+            item["starred"] = _iso_utc(local_match.updated_at or local_match.created_at)
+        return item
+
     return {
         "id": f"rec-{r.id}",
         "parent": "al-daily",
@@ -409,25 +436,23 @@ def _build_catalog(
 
         artists[ar_id]["_album_ids"].add(al_id)
 
-    # Register online daily recommendations as a virtual album ("al-daily") so clients like
-    # Symfonium that sync via search3 index every recommendation track and link pl-daily properly.
-    online_rec_songs: list[dict[str, Any]] = []
+    # Register all daily recommendations under virtual album ("al-daily") so both
+    # Albums -> Daily Recommend and Playlists -> Daily Recommend always show the exact same full list.
+    daily_rec_songs: list[dict[str, Any]] = []
     local_map = daily_local_map or {}
     if daily_recs:
         daily_ar_id = _artist_id("Easy Music 每日推荐")
         for r in daily_recs:
-            if r.norm_key and r.norm_key in local_map:
-                continue  # Already in local library catalog
-            sdict = _rec_to_subsonic(r, local_match=None, today=daily_date)
-            online_rec_songs.append(sdict)
+            sdict = _rec_to_subsonic(r, local_match=local_map.get(r.norm_key), today=daily_date)
+            daily_rec_songs.append(sdict)
             all_songs.append(sdict)
-            ar_name = (r.artist or "未知歌手").strip()
+            ar_name = (sdict.get("artist") or "未知歌手").strip()
             ar_id = _artist_id(ar_name)
             if ar_id not in artists:
                 artists[ar_id] = {
                     "id": ar_id,
                     "name": ar_name,
-                    "coverArt": f"rec-{r.id}",
+                    "coverArt": sdict.get("coverArt") or f"rec-{r.id}",
                     "albumCount": 0,
                     "_album_ids": set(),
                     "_tracks": [],
@@ -436,7 +461,7 @@ def _build_catalog(
             artists[ar_id].setdefault("_rec_ids", []).append(r.id)
             artists[ar_id]["_album_ids"].add("al-daily")
 
-        if online_rec_songs:
+        if daily_rec_songs:
             if daily_ar_id not in artists:
                 artists[daily_ar_id] = {
                     "id": daily_ar_id,
@@ -454,14 +479,14 @@ def _build_catalog(
                 "artist": "Easy Music 每日推荐",
                 "artistId": daily_ar_id,
                 "coverArt": "pl-daily",
-                "songCount": len(online_rec_songs),
-                "duration": sum(s.get("duration", 0) for s in online_rec_songs),
+                "songCount": len(daily_rec_songs),
+                "duration": sum(s.get("duration", 0) for s in daily_rec_songs),
                 "created": _iso_utc(latest_rec_dt),
                 "year": datetime.now().year,
                 "_created_dt": latest_rec_dt,
                 "_starred": False,
                 "_tracks": [],
-                "_song_dicts": online_rec_songs,
+                "_song_dicts": daily_rec_songs,
             }
 
     for ar in artists.values():
@@ -983,7 +1008,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
     if op == "getSongsByGenre":
         return _subsonic_response({"songsByGenre": {"song": []}}, fmt=fmt, callback=callback)
 
-    if op in ("scrobble", "savePlayQueue", "getPlayQueue", "getBookmarks"):
+    if op in ("scrobble", "savePlayQueue", "getPlayQueue", "getBookmarks", "createBookmark", "deleteBookmark"):
         if op == "getBookmarks":
             return _subsonic_response({"bookmarks": {}}, fmt=fmt, callback=callback)
         return _subsonic_response({}, fmt=fmt, callback=callback)
@@ -1109,6 +1134,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
         recent = tracks[:50]
 
         playlists = []
+        now_iso = _iso_utc(datetime.now(timezone.utc))
         if recs:
             playlists.append(
                 {
@@ -1120,7 +1146,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                     "songCount": len(recs),
                     "duration": sum(max(0, int((r.duration_ms or 0) // 1000)) for r in recs),
                     "created": _iso_utc(recs[0].created_at),
-                    "changed": _iso_utc(recs[0].created_at),
+                    "changed": now_iso,
                     "coverArt": "pl-daily",
                 }
             )
@@ -1134,7 +1160,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                 "songCount": len(favs),
                 "duration": sum(max(0, int((t.duration_ms or 0) // 1000)) for t in favs),
                 "created": _iso_utc(favs[0].created_at if favs else None),
-                "changed": _iso_utc(favs[0].updated_at if favs else None),
+                "changed": now_iso,
                 "coverArt": "pl-favorites",
             }
         )
@@ -1148,7 +1174,7 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                 "songCount": len(recent),
                 "duration": sum(max(0, int((t.duration_ms or 0) // 1000)) for t in recent),
                 "created": _iso_utc(recent[0].created_at if recent else None),
-                "changed": _iso_utc(recent[0].updated_at if recent else None),
+                "changed": now_iso,
                 "coverArt": "pl-recent",
             }
         )
