@@ -33,13 +33,13 @@
     <!-- Desktop Left Sidebar (224px) -->
     <aside
       class="hidden md:flex md:flex-col md:w-56 shrink-0 sticky top-0 h-screen border-r select-none"
-      style="background: var(--bg-sidebar); border-color: var(--border-subtle)"
+      style="background: var(--bg-sidebar); border-color: var(--border-subtle); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%)"
     >
       <div class="h-16 px-5 flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg flex items-center justify-center" style="background: var(--accent-soft); color: var(--accent)">
+        <div class="logo-tile w-9 h-9 rounded-xl flex items-center justify-center">
           <AudioWaveform class="w-5 h-5" />
         </div>
-        <span class="font-bold text-base tracking-tight">Easy Music</span>
+        <span class="font-bold text-base tracking-tight text-gradient">Easy Music</span>
       </div>
 
       <nav class="flex-1 px-3 py-2 space-y-1">
@@ -47,12 +47,8 @@
           v-for="item in navItems"
           :key="item.to"
           :to="item.to"
-          class="flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors"
-          :style="
-            route.path === item.to
-              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
-              : { color: 'var(--text-secondary)' }
-          "
+          class="nav-item flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium"
+          :class="{ 'nav-item--active': route.path === item.to }"
         >
           <span class="flex items-center gap-3">
             <component :is="item.icon" class="w-4 h-4" />
@@ -76,12 +72,8 @@
       <div class="p-3 border-t space-y-2" style="border-color: var(--border-subtle); padding-bottom: 92px">
         <RouterLink
           to="/settings"
-          class="flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors"
-          :style="
-            route.path === '/settings'
-              ? { background: 'var(--accent-soft)', color: 'var(--accent)' }
-              : { color: 'var(--text-secondary)' }
-          "
+          class="nav-item flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium"
+          :class="{ 'nav-item--active': route.path === '/settings' }"
         >
           <span class="flex items-center gap-3">
             <Settings class="w-4 h-4" />
@@ -102,13 +94,13 @@
       <!-- Top Bar with Global Search (Ctrl/Cmd + K) -->
       <header
         class="sticky top-0 z-20 h-16 px-4 md:px-7 flex items-center justify-between gap-3 border-b"
-        style="background: var(--glass-bg); backdrop-filter: blur(14px); border-color: var(--border-subtle)"
+        style="background: var(--glass-bg); backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%); border-color: var(--border-subtle)"
       >
         <div class="flex items-center gap-2 md:hidden">
-          <div class="w-7 h-7 rounded-lg flex items-center justify-center" style="background: var(--accent-soft); color: var(--accent)">
+          <div class="logo-tile w-7 h-7 rounded-lg flex items-center justify-center">
             <AudioWaveform class="w-4 h-4" />
           </div>
-          <span class="font-bold text-sm">Easy Music</span>
+          <span class="font-bold text-sm text-gradient">Easy Music</span>
         </div>
 
         <form @submit.prevent="onGlobalSearch" class="relative flex-1 min-w-0 max-w-xl">
@@ -151,20 +143,25 @@
 
       <!-- Route View with bottom clearance for MiniPlayer + Mobile Tab Bar -->
       <main class="flex-1 px-4 md:px-7 py-6 pb-40 md:pb-28 max-w-7xl w-full mx-auto">
-        <RouterView />
+        <RouterView v-slot="{ Component }">
+          <Transition name="page" mode="out-in">
+            <component :is="Component" :key="route.path" />
+          </Transition>
+        </RouterView>
       </main>
     </div>
 
     <!-- Mobile Bottom Tab Bar -->
     <nav
       class="md:hidden fixed bottom-0 left-0 right-0 z-30 h-14 grid grid-cols-5 border-t"
-      style="background: var(--bg-sidebar); border-color: var(--border-subtle)"
+      style="background: var(--glass-bg); backdrop-filter: blur(24px) saturate(170%); -webkit-backdrop-filter: blur(24px) saturate(170%); border-color: var(--border-subtle); padding-bottom: env(safe-area-inset-bottom)"
     >
       <RouterLink
         v-for="item in navItems"
         :key="item.to"
         :to="item.to"
-        class="flex flex-col items-center justify-center gap-0.5 text-[11px]"
+        class="tab-item flex flex-col items-center justify-center gap-0.5 text-[11px]"
+        :class="{ 'tab-item--active': route.path === item.to }"
         :style="route.path === item.to ? { color: 'var(--accent)' } : { color: 'var(--text-muted)' }"
       >
         <component :is="item.icon" class="w-4 h-4" />

@@ -169,7 +169,10 @@
   </div>
 
   <!-- Persistent Bottom Mini-Player -->
-  <div class="fixed bottom-14 md:bottom-0 left-0 right-0 z-30 h-16 md:h-20 glass-bar px-3 md:px-6 flex items-center gap-2.5 md:gap-6">
+  <div
+    class="fixed bottom-14 md:bottom-0 left-0 right-0 z-30 h-16 md:h-20 glass-bar px-3 md:px-6 flex items-center gap-2.5 md:gap-6"
+    :class="{ 'is-playing': player.playing }"
+  >
     <!-- Mobile floating seek timestamp pill while dragging -->
     <div
       v-if="isSeeking && player.currentTrack"
@@ -209,7 +212,8 @@
       @click="onMobileBarTap"
     >
       <div
-        class="w-10 h-10 md:w-12 md:h-12 rounded-xl overflow-hidden shrink-0 flex items-center justify-center"
+        class="cover-ring w-10 h-10 md:w-12 md:h-12 rounded-xl overflow-hidden shrink-0 flex items-center justify-center"
+        :class="{ 'is-playing': player.playing }"
         style="background: var(--bg-panel)"
       >
         <img
@@ -221,8 +225,9 @@
         <Music2 v-else class="w-5 h-5" style="color: var(--text-muted)" />
       </div>
       <div class="min-w-0 flex-1">
-        <div class="text-sm font-medium truncate">
-          {{ player.currentTrack?.title || "未在播放" }}
+        <div class="text-sm font-medium truncate flex items-center gap-2">
+          <span class="truncate">{{ player.currentTrack?.title || "未在播放" }}</span>
+          <span v-if="player.playing" class="eq" aria-hidden="true"><span /><span /><span /></span>
         </div>
         <div class="text-xs truncate flex items-center gap-1.5" style="color: var(--text-secondary)">
           <span class="truncate">{{ player.currentTrack?.artist || "选择一首歌开始试听" }}</span>
