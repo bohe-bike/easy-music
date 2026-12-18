@@ -672,8 +672,16 @@ async def _update_plex_playlist(
     async with AsyncSessionLocal() as session:
         managed_pl_id = (await get_setting_value(session, "plex.managed_playlist_id", "")).strip()
         managed_srv_id = (await get_setting_value(session, "plex.managed_server_id", "")).strip()
+        verified_proof = (await get_setting_value(session, "plex.managed_playlist_verified_v2", "")).strip()
 
-    if managed_srv_id and managed_srv_id != machine_id:
+    # Only trust a stored managed_playlist_id for deletion if it has a v2 verified ownership proof!
+    # Legacy unverified IDs from older versions are treated as untrusted (never deleted, P0).
+    is_verified_managed = bool(
+        managed_pl_id
+        and managed_srv_id == machine_id
+        and verified_proof == f"{machine_id}:{managed_pl_id}"
+    )
+    if not is_verified_managed:
         managed_pl_id = ""
 
     # Snapshot ALL pre-existing playlist IDs BEFORE creation (A)
@@ -681,7 +689,7 @@ async def _update_plex_playlist(
     existing_pls = pl_data.get("MediaContainer", {}).get("Metadata", []) or []
     pre_existing_ids = {str(pl.get("ratingKey") or "").strip() for pl in existing_pls if pl.get("ratingKey")}
 
-    old_managed_exists = bool(managed_pl_id and managed_pl_id in pre_existing_ids)
+    old_managed_exists = bool(is_verified_managed and managed_pl_id and managed_pl_id in pre_existing_ids)
     unmanaged_same_name = [
         pl for pl in existing_pls
         if (pl.get("title") or "").strip() == cfg.playlist_name
@@ -741,10 +749,12 @@ async def _update_plex_playlist(
     if not new_pl_id or new_pl_id in pre_existing_ids:
         raise RuntimeError("新建 Plex 歌单后无法唯一确认新歌单归属，已停止替换并保留原有歌单")
 
-    # Step 2: Persist new managed playlist ID & server ID BEFORE deleting the old managed playlist
+    # Step 2: Persist new managed playlist ID, server ID & v2 proof ATOMICALLY in ONE transaction BEFORE deleting old (P0)
     async with AsyncSessionLocal() as session:
-        await set_setting_value(session, "plex.managed_playlist_id", new_pl_id)
-        await set_setting_value(session, "plex.managed_server_id", machine_id)
+        await set_setting_value(session, "plex.managed_playlist_id", new_pl_id, commit=False)
+        await set_setting_value(session, "plex.managed_server_id", machine_id, commit=False)
+        await set_setting_value(session, "plex.managed_playlist_verified_v2", f"{machine_id}:{new_pl_id}", commit=False)
+        await session.commit()
 
     # Step 3: ONLY delete the previous Easy Music managed playlist ID (never unmanaged same-name playlists!)
     if old_managed_exists and managed_pl_id and managed_pl_id != new_pl_id:
@@ -771,7 +781,11 @@ async def _persist_last_sync_state() -> None:
         pass
 
 
-async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 45) -> dict[str, Any]:
+async def sync_daily_to_plex(
+    trigger: str = "manual",
+    scan_wait_seconds: int = 45,
+    allow_partial: bool = False,
+) -> dict[str, Any]:
     """Download today's daily recommendations into staging dir, refresh Plex, and update playlist."""
     if _sync_lock.locked():
         raise RuntimeError("Plex 每日推荐同步正在进行中，请稍候")
@@ -929,6 +943,11 @@ async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 4
                 if not ready_files:
                     raise RuntimeError("今日推荐曲目全部准备失败，已中止同步并保留往期文件与旧歌单")
 
+                if len(ready_files) < len(recs) and not allow_partial:
+                    raise RuntimeError(
+                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，失败 {failed} 首），已保留旧歌单并暂停清理（如需发布部分结果请显式启用 allow_partial）"
+                    )
+
                 # 5. Trigger Plex scan and wait for tracks to appear
                 _sync_state.stage = "scanning_plex"
                 _sync_state.message = f"已就绪 {len(ready_files)} 首，正在通知 Plex 扫描音乐库..."
@@ -1030,6 +1049,7 @@ async def sync_daily_to_plex(trigger: str = "manual", scan_wait_seconds: int = 4
                     "ok": True,
                     "batch_date": batch_date,
                     "total": len(recs),
+                    "prepared": len(ready_files),
                     "downloaded": downloaded,
                     "linked_local": linked_local,
                     "reused": reused,

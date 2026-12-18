@@ -1150,7 +1150,10 @@ async def subsonic_dispatch(endpoint: str, request: Request):
     if op in ("star", "unstar"):
         ids = _p_all(params, "id") + _p_all(params, "albumId") + _p_all(params, "artistId")
         is_star = op == "star"
+        from app.services.downloader import get_favorite_lock
+
         enqueue_items: list[tuple[str, DownloadCreateRequest]] = []
+        unstar_rec_keys: list[str] = []
         async with AsyncSessionLocal() as session:
             pending_favs = await _load_pending_fav_keys(session)
             pending_changed = False
@@ -1190,32 +1193,62 @@ async def subsonic_dispatch(endpoint: str, request: Request):
                             )
                         )
                     else:
-                        # Unstar on not-yet-downloaded recommendation: revoke pending favorite intent
-                        if rec.norm_key and rec.norm_key in pending_favs:
-                            pending_favs.discard(rec.norm_key)
-                            pending_changed = True
+                        if rec.norm_key:
+                            unstar_rec_keys.append(rec.norm_key)
             if pending_changed:
                 await _save_pending_fav_keys(session, pending_favs)
             await session.commit()
 
-        # Enqueue first; ONLY persist pending_favorite_keys for items that actually enqueued (D)
-        succeeded_nks: list[str] = []
+        # Serialized unstar on recommendations so mid-download unstar never races with completion
+        for nk in unstar_rec_keys:
+            async with get_favorite_lock(nk):
+                async with AsyncSessionLocal() as session:
+                    existing_lt = (
+                        await session.execute(
+                            select(LibraryTrack).where(
+                                LibraryTrack.norm_key == nk,
+                                LibraryTrack.is_offline == False,  # noqa: E712
+                            )
+                        )
+                    ).scalars().first()
+                    if existing_lt:
+                        existing_lt.is_favorite = False
+                    pending_favs = await _load_pending_fav_keys(session)
+                    if nk in pending_favs:
+                        pending_favs.discard(nk)
+                        await _save_pending_fav_keys(session, pending_favs)
+                    await session.commit()
+
+        # Enqueue first; then under per-track favorite lock re-check whether download ALREADY completed! (P1)
         enqueue_err: Optional[str] = None
         for nk, req in enqueue_items:
             try:
                 await download_manager.enqueue(req)
-                if nk:
-                    succeeded_nks.append(nk)
             except Exception as exc:
                 enqueue_err = f"Failed to enqueue download: {exc}"
                 break
 
-        if succeeded_nks:
-            async with AsyncSessionLocal() as session:
-                pending_favs = await _load_pending_fav_keys(session)
-                pending_favs.update(succeeded_nks)
-                await _save_pending_fav_keys(session, pending_favs)
-                await session.commit()
+            if nk:
+                async with get_favorite_lock(nk):
+                    async with AsyncSessionLocal() as session:
+                        existing_lt = (
+                            await session.execute(
+                                select(LibraryTrack).where(
+                                    LibraryTrack.norm_key == nk,
+                                    LibraryTrack.is_offline == False,  # noqa: E712
+                                )
+                            )
+                        ).scalars().first()
+                        pending_favs = await _load_pending_fav_keys(session)
+                        if existing_lt:
+                            existing_lt.is_favorite = True
+                            if nk in pending_favs:
+                                pending_favs.discard(nk)
+                                await _save_pending_fav_keys(session, pending_favs)
+                        else:
+                            pending_favs.add(nk)
+                            await _save_pending_fav_keys(session, pending_favs)
+                        await session.commit()
 
         if enqueue_err:
             return _subsonic_error(0, enqueue_err, fmt=fmt, callback=callback)

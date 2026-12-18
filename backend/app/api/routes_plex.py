@@ -80,14 +80,14 @@ async def plex_test(payload: PlexTestRequest):
 
 
 @router.post("/sync", dependencies=[Depends(require_auth)])
-async def trigger_plex_sync():
+async def trigger_plex_sync(allow_partial: bool = False):
     st = get_plex_sync_status()
     if st.get("running"):
         raise HTTPException(status_code=409, detail="Plex 每日推荐同步正在进行中，请稍候")
     cfg = await load_plex_config()
     if not cfg.url or not cfg.token or not cfg.section_id:
         raise HTTPException(status_code=400, detail="请先填写并保存 Plex 地址、Token 及目标音乐库")
-    asyncio.create_task(sync_daily_to_plex(trigger="manual"))
+    asyncio.create_task(sync_daily_to_plex(trigger="manual", allow_partial=allow_partial))
     return {"started": True, "status": get_plex_sync_status()}
 
 

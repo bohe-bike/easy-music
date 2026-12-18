@@ -36,6 +36,18 @@ from app.services.tagger import (
 MAX_RETRIES = 2
 LOSSLESS_FORMATS = {"flac", "wav", "ape", "alac"}
 
+# Per-norm_key lock serializing Subsonic star/unstar intent with download completion commit (P1)
+_favorite_locks: dict[str, asyncio.Lock] = {}
+
+
+def get_favorite_lock(norm_key: str) -> asyncio.Lock:
+    k = (norm_key or "").strip().lower()
+    lock = _favorite_locks.get(k)
+    if lock is None:
+        lock = asyncio.Lock()
+        _favorite_locks[k] = lock
+    return lock
+
 
 def _parse_bitrate_kbps(bitrate_str: str) -> int:
     if not bitrate_str:
@@ -1153,8 +1165,8 @@ class DownloadManager:
                 task.resolved_song_id = stream.resolved_song_id or task.song_id
                 task.actual_format = stream.audio_format
                 task.actual_bitrate = stream.bitrate
-                if note:
-                    task.message = note
+                # Clear stale error text from any previous failed attempt (P2)
+                task.message = note or ""
                 task.stage = "正在下载音频"
                 await session.commit()
                 event_bus.publish("task_update", task_to_dict(task))
@@ -1348,59 +1360,63 @@ class DownloadManager:
 
                     created_lrc: Optional[Path] = None
                     created_cover: Optional[Path] = None
-                    try:
-                        # Save sidecar .lrc only if not already present (protects manual lyrics, #01)
-                        if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 0):
-                            lrc_target.write_text(lyric_text, encoding="utf-8")
-                            created_lrc = lrc_target
-                        if save_cover and cover_bytes:
-                            cover_file = final_path.parent / "cover.jpg"
-                            if not cover_file.exists():
-                                cover_file.write_bytes(cover_bytes)
-                                created_cover = cover_file
+                    track_nk = build_norm_key(task.title, task.artist, task.version_tag)
+                    async with get_favorite_lock(track_nk):
+                        try:
+                            # Save sidecar .lrc only if not already present (protects manual lyrics, #01)
+                            if dl_lyric and lyric_text and not (lrc_target.exists() and lrc_target.stat().st_size > 0):
+                                lrc_target.write_text(lyric_text, encoding="utf-8")
+                                created_lrc = lrc_target
+                            if save_cover and cover_bytes:
+                                cover_file = final_path.parent / "cover.jpg"
+                                if not cover_file.exists():
+                                    cover_file.write_bytes(cover_bytes)
+                                    created_cover = cover_file
 
-                        # Register in library IN THE SAME DB TRANSACTION as task=completed (#05)
-                        lib_track = await register_downloaded_file(
-                            final_path,
-                            origin_source=task.resolved_source or task.source,
-                            origin_song_id=task.resolved_song_id or task.song_id,
-                            session=session,
-                        )
-                        # Apply pending Subsonic star intent if user starred this recommendation before download finished (P1-06)
-                        if lib_track and lib_track.norm_key:
-                            from app.core.auth import set_setting_value
+                            # Register in library IN THE SAME DB TRANSACTION as task=completed (#05)
+                            lib_track = await register_downloaded_file(
+                                final_path,
+                                origin_source=task.resolved_source or task.source,
+                                origin_song_id=task.resolved_song_id or task.song_id,
+                                session=session,
+                            )
+                            # Apply pending Subsonic star intent serialized with star/unstar via get_favorite_lock (P1)
+                            if lib_track and lib_track.norm_key:
+                                from app.core.auth import set_setting_value
 
-                            raw_pf = await get_setting_value(session, "subsonic.pending_favorite_keys", "[]")
-                            try:
-                                pf_set = set(json.loads(raw_pf or "[]"))
-                            except Exception:
-                                pf_set = set()
-                            if lib_track.norm_key in pf_set:
-                                lib_track.is_favorite = True
-                                pf_set.discard(lib_track.norm_key)
-                                await set_setting_value(
-                                    session,
-                                    "subsonic.pending_favorite_keys",
-                                    json.dumps(sorted(pf_set), ensure_ascii=False),
-                                    commit=False,
-                                )
+                                raw_pf = await get_setting_value(session, "subsonic.pending_favorite_keys", "[]")
+                                try:
+                                    pf_set = set(json.loads(raw_pf or "[]"))
+                                except Exception:
+                                    pf_set = set()
+                                if lib_track.norm_key in pf_set:
+                                    lib_track.is_favorite = True
+                                    pf_set.discard(lib_track.norm_key)
+                                    await set_setting_value(
+                                        session,
+                                        "subsonic.pending_favorite_keys",
+                                        json.dumps(sorted(pf_set), ensure_ascii=False),
+                                        commit=False,
+                                    )
 
-                        rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
-                        task.file_path = rel_path
-                        task.file_size = final_path.stat().st_size
-                        task.status = "completed_no_lyric" if (dl_lyric and lyric_failed) else "completed"
-                        task.stage = "已入库 · 缺歌词" if lyric_failed else "已完成"
-                        if lyric_failed:
-                            task.message = (task.message + " · " if task.message else "") + "音频已入库，未获取到歌词，可单独重试补歌词"
-                        await session.commit()
-                    except BaseException:
-                        await session.rollback()
-                        final_path.unlink(missing_ok=True)
-                        if created_lrc and created_lrc.exists():
-                            created_lrc.unlink(missing_ok=True)
-                        if created_cover and created_cover.exists():
-                            created_cover.unlink(missing_ok=True)
-                        raise
+                            rel_path = final_path.relative_to(Path(settings.music_dir)).as_posix()
+                            task.file_path = rel_path
+                            task.file_size = final_path.stat().st_size
+                            task.status = "completed_no_lyric" if (dl_lyric and lyric_failed) else "completed"
+                            task.stage = "已入库 · 缺歌词" if lyric_failed else "已完成"
+                            if lyric_failed:
+                                task.message = (note + " · " if note else "") + "音频已入库，未获取到歌词，可单独重试补歌词"
+                            else:
+                                task.message = note or ""
+                            await session.commit()
+                        except BaseException:
+                            await session.rollback()
+                            final_path.unlink(missing_ok=True)
+                            if created_lrc and created_lrc.exists():
+                                created_lrc.unlink(missing_ok=True)
+                            if created_cover and created_cover.exists():
+                                created_cover.unlink(missing_ok=True)
+                            raise
                     d = task_to_dict(task)
                     if lib_track:
                         d["library_track_id"] = lib_track.id
