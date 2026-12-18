@@ -60,7 +60,7 @@
         v-model="search.keyword"
         type="text"
         placeholder="输入歌曲、歌手或专辑名..."
-        class="flex-1 px-4 py-2.5 rounded-xl text-sm outline-none"
+        class="em-input flex-1 px-4 py-2.5 rounded-xl text-sm outline-none"
         style="background: var(--bg-panel); border: 1px solid var(--border-subtle); color: var(--text-primary)"
       />
       <button type="submit" class="btn-primary px-5 py-2.5 text-sm" :disabled="search.loading || !search.keyword.trim()">
@@ -98,14 +98,15 @@
       <div
         v-for="item in search.results"
         :key="`${item.source}:${item.song_id}`"
-        class="px-4 py-3 flex items-center gap-3.5 hover:bg-white/[0.03] transition-colors"
+        class="track-row px-4 py-3 flex items-center gap-3.5"
+        :class="{ 'track-row--playing': player.currentTrack?.uid === `${item.source}:${item.song_id}` }"
       >
         <button
           @click="playSong(item)"
           class="relative w-12 h-12 rounded-xl overflow-hidden shrink-0 group flex items-center justify-center"
           style="background: var(--bg-elevated)"
         >
-          <img v-if="item.cover_url" :src="item.cover_url" class="w-full h-full object-cover" />
+          <img v-if="item.cover_url" :src="item.cover_url" class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
           <Music2 v-else class="w-5 h-5" style="color: var(--text-muted)" />
           <div class="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
             <Play class="w-5 h-5 text-white ml-0.5" />
@@ -114,7 +115,19 @@
 
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2">
-            <span class="text-sm font-semibold truncate">{{ item.title }}</span>
+            <span
+              class="text-sm font-semibold truncate"
+              :style="player.currentTrack?.uid === `${item.source}:${item.song_id}` ? { color: 'var(--accent)' } : {}"
+            >
+              {{ item.title }}
+            </span>
+            <span
+              v-if="player.currentTrack?.uid === `${item.source}:${item.song_id}` && player.playing"
+              class="eq"
+              aria-hidden="true"
+            >
+              <span /><span /><span />
+            </span>
             <span
               v-if="item.version_tag"
               class="px-1.5 py-0.5 rounded text-[10px]"

@@ -16,12 +16,12 @@
     </div>
 
     <!-- Empty Library First-Run Onboarding (§5.3 / P0) -->
-    <div v-if="!loading && data.library_tracks === 0 && !data.items.length" class="panel p-8 md:p-12 text-center space-y-5">
-      <div class="w-16 h-16 mx-auto rounded-2xl flex items-center justify-center" style="background: var(--accent-soft); color: var(--accent)">
+    <div v-if="!loading && data.library_tracks === 0 && !data.items.length" class="panel hero-card p-8 md:p-12 text-center space-y-5 relative overflow-hidden">
+      <div class="logo-tile w-16 h-16 mx-auto rounded-2xl flex items-center justify-center relative z-10">
         <AudioWaveform class="w-8 h-8" />
       </div>
-      <div class="space-y-1.5 max-w-md mx-auto">
-        <h1 class="text-xl font-bold">欢迎使用 Easy Music</h1>
+      <div class="space-y-1.5 max-w-md mx-auto relative z-10">
+        <h1 class="text-2xl font-bold text-gradient">欢迎使用 Easy Music</h1>
         <p class="text-sm" style="color: var(--text-secondary)">
           你的本地曲库目前为空。先搜索下载几首喜欢的歌，或导入已有歌单 / 扫描 NAS 音乐目录，之后这里每天 06:00 会为你生成个性化每日推荐。
         </p>
@@ -107,7 +107,7 @@
           </div>
 
           <!-- Right: 3 Stacked Covers (§5.3) -->
-          <div v-if="heroCovers.length" class="hidden lg:flex items-center -space-x-6 pr-2 shrink-0">
+          <div v-if="heroCovers.length" class="hero-covers hidden lg:flex items-center -space-x-6 pr-2 shrink-0">
             <img
               v-for="(c, idx) in heroCovers"
               :key="idx"
@@ -156,7 +156,8 @@
         <div
           v-for="(item, idx) in data.items"
           :key="item.id"
-          class="px-4 py-3 flex items-center gap-3.5 transition-colors hover:bg-white/[0.03]"
+          class="track-row px-4 py-3 flex items-center gap-3.5"
+          :class="{ 'track-row--playing': isPlayingItem(item) }"
         >
           <input
             v-if="batchMode"
@@ -174,7 +175,7 @@
             style="background: var(--bg-elevated)"
             :aria-label="`试听 ${item.title}`"
           >
-            <img v-if="item.cover_url" :src="item.cover_url" class="w-full h-full object-cover" />
+            <img v-if="item.cover_url" :src="item.cover_url" class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
             <Music2 v-else class="w-5 h-5" style="color: var(--text-muted)" />
             <div
               class="absolute inset-0 flex items-center justify-center transition-opacity"
@@ -194,6 +195,7 @@
               >
                 {{ item.title }}
               </span>
+              <span v-if="isPlayingItem(item) && player.playing" class="eq" aria-hidden="true"><span /><span /><span /></span>
               <span
                 v-if="item.in_library"
                 class="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"

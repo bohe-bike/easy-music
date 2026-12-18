@@ -3,7 +3,7 @@
     <!-- Header & Live Speed -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-xl font-bold">下载中心</h1>
+        <h1 class="text-xl font-bold text-gradient">下载中心</h1>
         <p class="text-xs mt-0.5" style="color: var(--text-secondary)">
           实时任务队列 · 原子写入与自动标签校验 · 清理历史不会删除音频文件
         </p>
@@ -66,7 +66,7 @@
         <input
           v-model="keyword"
           placeholder="筛选歌名/歌手/专辑..."
-          class="px-3 py-1.5 rounded-xl text-xs outline-none w-44"
+          class="em-input px-3 py-1.5 rounded-xl text-xs outline-none w-44"
           style="background: var(--bg-panel); border: 1px solid var(--border-subtle); color: var(--text-primary)"
         />
       </div>
@@ -189,7 +189,7 @@
 
         <!-- Byte Progress Bar ONLY during active transfer (§5.3) -->
         <div v-if="t.status === 'downloading'" class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--bg-app)">
-          <div class="h-full transition-all duration-300" style="background: var(--accent)" :style="{ width: `${t.progress}%` }" />
+          <div class="em-progress-fill h-full transition-all duration-300 rounded-full" :style="{ width: `${t.progress}%` }" />
         </div>
 
         <!-- Inline Needs-Review Version Confirm -->
@@ -216,11 +216,11 @@
     <!-- Fulfill from Custom URL Modal (Mobile-safe z-[60] bottom sheet / desktop center) -->
     <div
       v-if="fulfillModal.open"
-      class="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+      class="em-modal-backdrop fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
       @click.self="fulfillModal.open = false"
     >
       <div
-        class="panel w-full sm:max-w-md p-5 sm:p-6 space-y-4 rounded-b-none sm:rounded-2xl max-h-[88dvh] overflow-y-auto"
+        class="em-modal-card panel w-full sm:max-w-md p-5 sm:p-6 space-y-4 rounded-b-none sm:rounded-2xl max-h-[88dvh] overflow-y-auto"
         style="padding-bottom: calc(1.5rem + env(safe-area-inset-bottom))"
       >
         <div>
@@ -294,11 +294,11 @@
     <!-- Manual Supplement Duration Mismatch Confirmation (P1-01) -->
     <div
       v-if="durationConfirm.open"
-      class="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+      class="em-modal-backdrop fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
       @click.self="durationConfirm.open = false"
     >
       <div
-        class="panel w-full sm:max-w-md p-5 sm:p-6 space-y-4 rounded-b-none sm:rounded-2xl max-h-[88dvh] overflow-y-auto"
+        class="em-modal-card panel w-full sm:max-w-md p-5 sm:p-6 space-y-4 rounded-b-none sm:rounded-2xl max-h-[88dvh] overflow-y-auto"
         style="padding-bottom: calc(1.5rem + env(safe-area-inset-bottom))"
       >
         <div>

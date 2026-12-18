@@ -4,7 +4,7 @@
     <section class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 class="text-xl font-bold">音源状态管理</h1>
+          <h1 class="text-xl font-bold text-gradient">音源状态管理</h1>
           <p class="text-xs mt-0.5" style="color: var(--text-secondary)">
             隔离各平台故障 · 酷我默认开箱即用 · 网易云由容器内置 API 托管
           </p>
@@ -38,7 +38,7 @@
         <div
           v-for="s in app.sources"
           :key="s.name"
-          class="panel p-5 space-y-4 transition-opacity"
+          class="panel source-card p-5 space-y-4"
           :class="{ 'opacity-65': !s.enabled }"
         >
           <!-- Card Header: Name + Status + Toggle -->
@@ -63,7 +63,11 @@
                 </span>
               </div>
               <div class="flex items-center gap-2 text-xs">
-                <span class="w-2 h-2 rounded-full" :style="{ background: dotColor(s.status) }" />
+                <span
+                  class="w-2 h-2 rounded-full"
+                  :class="{ 'status-dot--pulse': s.enabled && s.status === 'healthy' }"
+                  :style="{ background: dotColor(s.status) }"
+                />
                 <span :style="{ color: dotColor(s.status) }">{{ statusLabel(s.status) }}</span>
                 <span v-if="s.latency_ms" style="color: var(--text-muted)">· {{ s.latency_ms }}ms</span>
               </div>

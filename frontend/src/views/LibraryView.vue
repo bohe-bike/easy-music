@@ -3,7 +3,7 @@
     <!-- Top Stats & Tools Bar -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-xl font-bold">音乐库与工具</h1>
+        <h1 class="text-xl font-bold text-gradient">音乐库与工具</h1>
         <p class="text-xs mt-0.5" style="color: var(--text-secondary)">
           共 {{ stats.total_tracks }} 首本地曲目 · {{ stats.total_artists }} 位歌手 · 缺歌词 {{ stats.missing_lyrics }} 首
           <span v-if="stats.offline > 0" style="color: var(--danger)"> · 离线 {{ stats.offline }} 首</span>
@@ -49,7 +49,7 @@
         v-model="q"
         @input="loadTracks(1)"
         placeholder="搜索本地歌名、歌手、专辑或路径..."
-        class="flex-1 min-w-[200px] px-3.5 py-2 rounded-xl text-sm outline-none"
+        class="em-input flex-1 min-w-[200px] px-3.5 py-2 rounded-xl text-sm outline-none"
         style="background: var(--bg-panel); border: 1px solid var(--border-subtle); color: var(--text-primary)"
       />
       <button
@@ -94,14 +94,15 @@
       <div
         v-for="(tr, idx) in tracks"
         :key="tr.id"
-        class="px-4 py-3 flex items-center gap-3.5 hover:bg-white/[0.03] transition-colors"
+        class="track-row px-4 py-3 flex items-center gap-3.5"
+        :class="{ 'track-row--playing': player.currentTrack?.uid === `local:${tr.id}` }"
       >
         <button
           @click="playLocal(idx)"
           class="relative w-11 h-11 rounded-xl overflow-hidden shrink-0 group flex items-center justify-center"
           style="background: var(--bg-elevated)"
         >
-          <img v-if="tr.cover_url" :src="tr.cover_url" class="w-full h-full object-cover" />
+          <img v-if="tr.cover_url" :src="tr.cover_url" class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
           <Music2 v-else class="w-5 h-5" style="color: var(--text-muted)" />
           <div class="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center">
             <Play class="w-4 h-4 text-white ml-0.5" />
@@ -110,7 +111,15 @@
 
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2">
-            <span class="text-sm font-semibold truncate">{{ tr.title }}</span>
+            <span
+              class="text-sm font-semibold truncate"
+              :style="player.currentTrack?.uid === `local:${tr.id}` ? { color: 'var(--accent)' } : {}"
+            >
+              {{ tr.title }}
+            </span>
+            <span v-if="player.currentTrack?.uid === `local:${tr.id}` && player.playing" class="eq" aria-hidden="true">
+              <span /><span /><span />
+            </span>
             <span class="px-1.5 py-0.5 rounded text-[10px]" style="background: var(--bg-elevated); color: var(--text-secondary)">
               {{ (tr.audio_format || "").toUpperCase() }}
             </span>
@@ -147,11 +156,11 @@
     <!-- Quality Upgrade / 洗版 Modal (Mobile-safe z-[60] bottom sheet) -->
     <div
       v-if="upgradeModal"
-      class="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+      class="em-modal-backdrop fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
       @click.self="upgradeModal = false"
     >
       <div
-        class="panel w-full sm:max-w-2xl p-5 sm:p-6 space-y-4 max-h-[88dvh] flex flex-col rounded-b-none sm:rounded-2xl"
+        class="em-modal-card panel w-full sm:max-w-2xl p-5 sm:p-6 space-y-4 max-h-[88dvh] flex flex-col rounded-b-none sm:rounded-2xl"
         style="padding-bottom: calc(1.25rem + env(safe-area-inset-bottom))"
       >
         <div class="flex items-center justify-between">
@@ -290,11 +299,11 @@
     <!-- Lyric Repair Modal (Mobile-safe z-[60] bottom sheet) -->
     <div
       v-if="repairModal"
-      class="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+      class="em-modal-backdrop fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
       @click.self="repairModal = false"
     >
       <div
-        class="panel w-full sm:max-w-lg p-5 sm:p-6 space-y-4 max-h-[88dvh] overflow-y-auto rounded-b-none sm:rounded-2xl"
+        class="em-modal-card panel w-full sm:max-w-lg p-5 sm:p-6 space-y-4 max-h-[88dvh] overflow-y-auto rounded-b-none sm:rounded-2xl"
         style="padding-bottom: calc(1.5rem + env(safe-area-inset-bottom))"
       >
         <div class="flex items-center justify-between">

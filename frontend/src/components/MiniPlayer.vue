@@ -2,17 +2,36 @@
   <!-- Lyrics Slide-over / Mobile Sheet (z-[60], above MiniPlayer & tab bar, never occluded) -->
   <div
     v-if="player.showLyrics && player.currentTrack"
-    class="fixed inset-0 z-[60] md:inset-auto md:bottom-24 md:right-6 md:w-96 flex items-end md:block bg-black/60 md:bg-transparent"
+    class="em-modal-backdrop fixed inset-0 z-[60] md:inset-auto md:bottom-24 md:right-6 md:w-96 flex items-end md:block bg-black/60 md:bg-transparent md:backdrop-blur-none"
     @click.self="player.showLyrics = false"
   >
     <div
-      class="panel w-full md:w-96 p-5 shadow-2xl h-[72dvh] md:h-[60vh] flex flex-col rounded-b-none md:rounded-2xl"
+      class="em-modal-card panel relative overflow-hidden w-full md:w-96 p-5 shadow-2xl h-[75dvh] md:h-[62vh] flex flex-col rounded-b-none md:rounded-2xl"
       style="padding-bottom: calc(1.25rem + env(safe-area-inset-bottom))"
     >
+      <!-- Ambient blurred album art inside Lyrics Sheet -->
+      <div
+        v-if="player.currentTrack.cover_url"
+        class="absolute inset-0 -z-10 pointer-events-none opacity-25 scale-125"
+        :style="{
+          backgroundImage: `url(${player.currentTrack.cover_url})`,
+          backgroundSize: 'cover',
+          backgroundPosition: 'center',
+          filter: 'blur(42px) saturate(180%)',
+        }"
+      />
       <div class="flex items-center justify-between pb-3 border-b shrink-0" style="border-color: var(--border-subtle)">
-        <div class="min-w-0 pr-2">
-          <div class="font-semibold text-sm truncate">{{ player.currentTrack.title }}</div>
-          <div class="text-xs truncate" style="color: var(--text-secondary)">{{ player.currentTrack.artist }}</div>
+        <div class="flex items-center gap-3 min-w-0 pr-2">
+          <img
+            v-if="player.currentTrack.cover_url"
+            :src="player.currentTrack.cover_url"
+            alt="cover"
+            class="w-10 h-10 rounded-xl object-cover shrink-0 shadow-md"
+          />
+          <div class="min-w-0">
+            <div class="font-semibold text-sm truncate">{{ player.currentTrack.title }}</div>
+            <div class="text-xs truncate" style="color: var(--text-secondary)">{{ player.currentTrack.artist }}</div>
+          </div>
         </div>
         <button @click="player.showLyrics = false" class="p-2 rounded-lg btn-ghost shrink-0" aria-label="关闭歌词">
           <X class="w-4 h-4" />
@@ -22,7 +41,7 @@
         ref="lyricContainer"
         @wheel.passive="onUserLyricScroll"
         @touchstart.passive="onUserLyricScroll"
-        class="flex-1 overflow-y-auto py-16 space-y-3 text-center text-sm scroll-smooth"
+        class="lyrics-mask flex-1 overflow-y-auto py-16 space-y-3 text-center text-sm scroll-smooth"
       >
         <p v-if="player.lyricLoading" style="color: var(--text-muted)">正在加载歌词...</p>
         <p v-else-if="!player.lyricLines.length" style="color: var(--text-muted)">暂无同步歌词</p>
@@ -31,11 +50,12 @@
           :key="idx"
           :ref="(el) => setLyricLineRef(el, idx)"
           @click="player.seek(line.timeSec)"
-          class="block w-full transition-all duration-300 px-3 py-1 rounded-lg hover:bg-white/5 cursor-pointer"
+          class="block w-full transition-all duration-300 px-3 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer"
+          :class="idx === activeLyricIndex ? 'lyric-line--active' : ''"
           :style="
             idx === activeLyricIndex
-              ? { color: 'var(--accent)', fontWeight: 700, fontSize: '16px', transform: 'scale(1.03)' }
-              : { color: 'var(--text-secondary)', opacity: 0.72 }
+              ? {}
+              : { color: 'var(--text-secondary)', opacity: Math.abs(idx - activeLyricIndex) <= 2 ? 0.78 : 0.42 }
           "
         >
           {{ line.text }}
@@ -118,11 +138,11 @@
   <!-- Queue Drawer / Mobile Sheet (z-[60], never occluded) -->
   <div
     v-if="player.showQueue"
-    class="fixed inset-0 z-[60] md:inset-auto md:bottom-24 md:right-6 md:w-96 flex items-end md:block bg-black/60 md:bg-transparent"
+    class="em-modal-backdrop fixed inset-0 z-[60] md:inset-auto md:bottom-24 md:right-6 md:w-96 flex items-end md:block bg-black/60 md:bg-transparent md:backdrop-blur-none"
     @click.self="player.showQueue = false"
   >
     <div
-      class="panel w-full md:w-96 p-4 shadow-2xl h-[70dvh] md:h-[60vh] flex flex-col rounded-b-none md:rounded-2xl"
+      class="em-modal-card panel w-full md:w-96 p-4 shadow-2xl h-[70dvh] md:h-[60vh] flex flex-col rounded-b-none md:rounded-2xl"
       style="padding-bottom: calc(1rem + env(safe-area-inset-bottom))"
     >
       <div class="flex items-center justify-between pb-3 border-b shrink-0" style="border-color: var(--border-subtle)">
@@ -147,10 +167,11 @@
             </span>
             <div class="min-w-0 flex-1">
               <div
-                class="text-sm truncate"
+                class="text-sm truncate flex items-center gap-2"
                 :style="idx === player.currentIndex ? { color: 'var(--accent)', fontWeight: 600 } : {}"
               >
-                {{ tr.title }}
+                <span class="truncate">{{ tr.title }}</span>
+                <span v-if="idx === player.currentIndex && player.playing" class="eq" aria-hidden="true"><span /><span /><span /></span>
               </div>
               <div class="text-xs truncate" style="color: var(--text-muted)">{{ tr.artist }}</div>
             </div>
@@ -267,8 +288,8 @@
         </button>
       </div>
 
-      <div class="hidden md:flex items-center gap-2.5 w-full mt-1">
-        <span class="text-[11px] w-10 text-right tabular-nums" style="color: var(--text-muted)">
+      <div class="hidden md:flex items-center gap-2.5 w-full mt-0.5">
+        <span class="text-[11px] w-10 text-right tabular-nums leading-none" style="color: var(--text-muted)">
           {{ formatDuration(displayedTime * 1000) }}
         </span>
         <input
@@ -291,7 +312,7 @@
           @touchcancel="onSeekEnd"
           class="em-slider flex-1"
         />
-        <span class="text-[11px] w-10 tabular-nums" style="color: var(--text-muted)">
+        <span class="text-[11px] w-10 tabular-nums leading-none" style="color: var(--text-muted)">
           {{ formatDuration(effectiveDuration * 1000) }}
         </span>
       </div>

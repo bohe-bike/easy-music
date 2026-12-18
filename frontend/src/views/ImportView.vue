@@ -27,12 +27,12 @@
         <input
           v-model="urlInput"
           placeholder="粘贴网易云 / QQ / 酷我 / Spotify / YouTube Music 歌单或专辑链接"
-          class="flex-1 px-4 py-2.5 rounded-xl text-sm outline-none"
+          class="em-input flex-1 px-4 py-2.5 rounded-xl text-sm outline-none"
           style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
         />
         <select
           v-model="quality"
-          class="px-3 py-2.5 rounded-xl text-sm outline-none"
+          class="em-input px-3 py-2.5 rounded-xl text-sm outline-none"
           style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
         >
           <option value="">继承默认音质</option>
@@ -54,7 +54,7 @@
         v-model="textInput"
         rows="5"
         placeholder="晴天 - 周杰伦&#10;七里香 - 周杰伦&#10;富士山下 - 陈奕迅"
-        class="w-full p-3.5 rounded-xl text-sm outline-none"
+        class="em-input w-full p-3.5 rounded-xl text-sm outline-none"
         style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary)"
       />
       <div class="flex justify-end">

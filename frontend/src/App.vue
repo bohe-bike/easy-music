@@ -3,11 +3,11 @@
   <div v-if="app.authChecked && app.authEnabled && !app.authenticated" class="min-h-screen flex items-center justify-center p-4">
     <div class="panel w-full max-w-sm p-6 space-y-5">
       <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl flex items-center justify-center" style="background: var(--accent-soft); color: var(--accent)">
+        <div class="logo-tile w-10 h-10 rounded-xl flex items-center justify-center">
           <AudioWaveform class="w-6 h-6" />
         </div>
         <div>
-          <h1 class="text-lg font-bold">Easy Music</h1>
+          <h1 class="text-lg font-bold text-gradient">Easy Music</h1>
           <p class="text-xs" style="color: var(--text-secondary)">已启用访问保护，请输入密码登录</p>
         </div>
       </div>
@@ -29,7 +29,15 @@
   </div>
 
   <!-- Main Unified App Shell -->
-  <div v-else class="min-h-screen flex flex-col md:flex-row">
+  <div v-else class="min-h-screen flex flex-col md:flex-row relative">
+    <!-- Dynamic blurred ambient cover-art backdrop when playing -->
+    <div
+      class="ambient-cover"
+      :class="{ 'ambient-cover--visible': Boolean(player.currentTrack?.cover_url) }"
+      :style="player.currentTrack?.cover_url ? { backgroundImage: `url(${player.currentTrack.cover_url})` } : {}"
+      aria-hidden="true"
+    />
+
     <!-- Desktop Left Sidebar (224px) -->
     <aside
       class="hidden md:flex md:flex-col md:w-56 shrink-0 sticky top-0 h-screen border-r select-none"
@@ -110,7 +118,7 @@
             v-model="globalQuery"
             type="text"
             placeholder="搜索歌曲、歌手、专辑，或直接粘贴歌单链接 (Ctrl+K)"
-            class="w-full pl-10 pr-16 py-2 rounded-xl text-sm outline-none transition-colors"
+            class="em-input w-full pl-10 pr-3 sm:pr-16 py-2 rounded-xl text-sm outline-none"
             style="background: var(--bg-panel); border: 1px solid var(--border-subtle); color: var(--text-primary)"
           />
           <kbd
@@ -130,6 +138,16 @@
             <ArrowDown class="w-3.5 h-3.5" />
             <span>{{ formatBytes(downloads.totalSpeedBps) }}/s</span>
           </div>
+          <button
+            type="button"
+            @click="app.applyTheme(app.theme === 'dark' ? 'light' : 'dark')"
+            class="p-2 rounded-xl btn-ghost"
+            :title="app.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+            :aria-label="app.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
+          >
+            <Sun v-if="app.theme === 'dark'" class="w-4 h-4" />
+            <Moon v-else class="w-4 h-4" />
+          </button>
           <RouterLink
             to="/settings"
             class="md:hidden p-2 rounded-lg"
@@ -242,19 +260,23 @@ import {
   Download,
   Library,
   ListPlus,
+  Moon,
   Search,
   Settings,
+  Sun,
   X,
 } from "lucide-vue-next";
 import { api, formatBytes } from "./api/client";
 import { useAppStore } from "./stores/app";
 import { useDownloadsStore } from "./stores/downloads";
+import { usePlayerStore } from "./stores/player";
 import MiniPlayer from "./components/MiniPlayer.vue";
 
 const route = useRoute();
 const router = useRouter();
 const app = useAppStore();
 const downloads = useDownloadsStore();
+const player = usePlayerStore();
 
 const globalQuery = ref("");
 const globalSearchInput = ref<HTMLInputElement | null>(null);
