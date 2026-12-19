@@ -612,6 +612,8 @@ def _cleanup_old_staging_dirs(
         return 0
     excluded = {p.replace("\\", "/").lower() for p in (exclude_paths or set())}
     trash_root = staging_root / STAGING_TRASH_DIR
+    if trash_root.exists():
+        _ensure_trash_plexignore(trash_root)
     for child in list(staging_root.iterdir()):
         if child.name in (keep_date, STAGING_TRASH_DIR, STAGING_MARKER_FILE):
             continue
@@ -636,6 +638,7 @@ def _cleanup_old_staging_dirs(
                         still_kept = True
                         continue
                     if src.exists() and src.is_file():
+                        _ensure_trash_plexignore(trash_root)
                         batch_trash.mkdir(parents=True, exist_ok=True)
                         dst = _non_colliding_path(batch_trash / src.name)
                         shutil.move(str(src), str(dst))
@@ -653,6 +656,50 @@ def _cleanup_old_staging_dirs(
         except Exception:
             continue
     return removed
+
+
+def _ensure_trash_plexignore(trash_root: Path) -> None:
+    """Ensure `.trash/.plexignore` exists so Plex never scans recoverable old batches back into the library."""
+    try:
+        trash_root.mkdir(parents=True, exist_ok=True)
+        ignore_file = trash_root / ".plexignore"
+        if not ignore_file.exists():
+            ignore_file.write_text("*\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def _refresh_and_empty_plex_trash(
+    client: httpx.AsyncClient,
+    cfg: PlexSyncConfig,
+    wait_seconds: float = 3.0,
+) -> tuple[bool, str]:
+    """Trigger Plex rescan after removing old staging files, then empty section trash to clear red-trash entries."""
+    try:
+        refresh_resp = await client.get(
+            f"{cfg.url}/library/sections/{cfg.section_id}/refresh",
+            headers=_plex_headers(cfg.token),
+        )
+        status_code = getattr(refresh_resp, "status_code", 200)
+        if status_code >= 400:
+            return False, f"刷新返回 HTTP {status_code}"
+    except Exception as exc:
+        return False, f"刷新请求异常：{exc}"
+
+    if wait_seconds > 0:
+        await asyncio.sleep(wait_seconds)
+
+    try:
+        trash_resp = await client.put(
+            f"{cfg.url}/library/sections/{cfg.section_id}/emptyTrash",
+            headers=_plex_headers(cfg.token),
+        )
+        status_code = getattr(trash_resp, "status_code", 200)
+        if status_code >= 400:
+            return False, f"清空回收站返回 HTTP {status_code}"
+        return True, ""
+    except Exception as exc:
+        return False, f"清空回收站异常：{exc}"
 
 
 async def _load_pending_delete_playlists(session) -> list[dict[str, str]]:
@@ -1293,6 +1340,8 @@ async def sync_daily_to_plex(
 
                 # 7. Cleanup old managed batches ONLY AFTER promotion, playlist verification, AND old playlist deletion ALL succeed!
                 cleanup_skipped_reason = ""
+                plex_trash_emptied = False
+                plex_trash_error = ""
                 if not old_playlist_deleted:
                     cleanup_skipped_reason = (
                         f"旧受管歌单（{', '.join(pending_delete_ids)}）删除失败（{delete_error}），"
@@ -1309,6 +1358,14 @@ async def sync_daily_to_plex(
                         cleaned = _cleanup_old_staging_dirs(
                             staging_root, keep_date=batch_date, exclude_paths=matched_plex_paths
                         )
+                        trash_root = staging_root / STAGING_TRASH_DIR
+                        if cleaned > 0 or trash_root.exists():
+                            _ensure_trash_plexignore(trash_root)
+                            _sync_state.message = "正在通知 Plex 重新扫描并清空回收站残留..."
+                            wait_sec = 3.0 if scan_wait_seconds >= 6 else 0.15
+                            plex_trash_emptied, plex_trash_error = await _refresh_and_empty_plex_trash(
+                                client, cfg, wait_seconds=wait_sec
+                            )
 
                 partial_success = (not old_playlist_deleted) or (not promote_ok)
                 sync_ok = not partial_success
@@ -1327,6 +1384,10 @@ async def sync_daily_to_plex(
                     details_parts.append(f"留存主库 {promoted}")
                 if cleaned:
                     details_parts.append(f"移入回收区 {cleaned}")
+                if plex_trash_emptied:
+                    details_parts.append("已清空 Plex 回收站")
+                elif plex_trash_error:
+                    details_parts.append(f"清空 Plex 回收站失败（{plex_trash_error}）")
                 if cleanup_skipped_reason:
                     details_parts.append(cleanup_skipped_reason)
 
@@ -1352,6 +1413,8 @@ async def sync_daily_to_plex(
                     "promoted": promoted,
                     "promote_ok": promote_ok,
                     "cleaned": cleaned,
+                    "plex_trash_emptied": plex_trash_emptied,
+                    "plex_trash_error": plex_trash_error,
                     "cleanup_skipped_reason": cleanup_skipped_reason,
                     "matched_in_plex": matched_in_plex,
                     "verified_in_playlist": verified_in_playlist,
