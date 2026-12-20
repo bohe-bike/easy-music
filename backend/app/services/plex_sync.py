@@ -598,18 +598,20 @@ async def _promote_rated_staging_tracks(
     return promoted, ok, any_error
 
 
-def _cleanup_old_staging_dirs(
+def _cleanup_old_staging_dirs_with_paths(
     staging_root: Path,
     keep_date: str,
     exclude_paths: Optional[set[str]] = None,
-) -> int:
+) -> tuple[int, set[str]]:
     """
     Safely move ONLY manifest-tracked files from previous Easy Music batches into recoverable `.trash/` (P0-01, B).
+    Returns `(removed_audio_count, removed_managed_suffixes)`.
     NEVER deletes unmanaged directories, root files, unknown files, or paths still referenced by the active playlist!
     """
     removed = 0
+    removed_suffixes: set[str] = set()
     if not staging_root.exists() or not (staging_root / STAGING_MARKER_FILE).exists():
-        return 0
+        return 0, removed_suffixes
     excluded = {p.replace("\\", "/").lower() for p in (exclude_paths or set())}
     trash_root = staging_root / STAGING_TRASH_DIR
     if trash_root.exists():
@@ -644,6 +646,7 @@ def _cleanup_old_staging_dirs(
                         shutil.move(str(src), str(dst))
                         if src.suffix.lower() in _AUDIO_EXTS:
                             removed += 1
+                            removed_suffixes.add(rel_suffix)
                 if still_kept:
                     remaining_entries[fname] = entry
             if remaining_entries:
@@ -655,6 +658,17 @@ def _cleanup_old_staging_dirs(
                     child.rmdir()
         except Exception:
             continue
+    return removed, removed_suffixes
+
+
+def _cleanup_old_staging_dirs(
+    staging_root: Path,
+    keep_date: str,
+    exclude_paths: Optional[set[str]] = None,
+) -> int:
+    removed, _ = _cleanup_old_staging_dirs_with_paths(
+        staging_root, keep_date=keep_date, exclude_paths=exclude_paths
+    )
     return removed
 
 
@@ -669,37 +683,217 @@ def _ensure_trash_plexignore(trash_root: Path) -> None:
         pass
 
 
+def _track_matches_suffix(meta: dict[str, Any], target_suffixes: set[str]) -> bool:
+    if not target_suffixes:
+        return False
+    for raw_fp in _extract_track_filepaths(meta):
+        norm = raw_fp.replace("\\", "/").lower()
+        if any(norm.endswith(suf) for suf in target_suffixes):
+            return True
+    return False
+
+
+def _track_is_deleted_managed_old_batch(
+    meta: dict[str, Any],
+    staging_subdir: str,
+    keep_date: str,
+) -> bool:
+    if not meta.get("deletedAt"):
+        return False
+    if not staging_subdir:
+        return False
+    marker = f"/{staging_subdir.lower()}/"
+    keep_marker = f"/{staging_subdir.lower()}/{keep_date.lower()}/" if keep_date else ""
+    for raw_fp in _extract_track_filepaths(meta):
+        norm = raw_fp.replace("\\", "/").lower()
+        if marker in norm and (not keep_marker or keep_marker not in norm):
+            return True
+    return False
+
+
+async def _is_plex_section_scanning(client: httpx.AsyncClient, cfg: PlexSyncConfig) -> Optional[bool]:
+    """
+    Check whether Plex is currently scanning/refreshing the target section.
+    Inspects both `/library/sections` (`refreshing`) and `/activities` (`library.update.section`)
+    because Plex silently drops a new `/refresh` while a previous scan's Media Analysis activity is still active!
+    Returns True if busy, False if idle, None if the server/mock does not expose section status.
+    """
+    saw_status = False
+    busy = False
+    try:
+        resp = await client.get(
+            f"{cfg.url}/library/sections",
+            headers=_plex_headers(cfg.token),
+        )
+        if getattr(resp, "status_code", 200) < 400:
+            data = resp.json()
+            dirs = (data or {}).get("MediaContainer", {}).get("Directory", []) or []
+            for d in dirs:
+                if str(d.get("key") or "") == str(cfg.section_id):
+                    saw_status = True
+                    val = d.get("refreshing")
+                    if isinstance(val, bool):
+                        busy = busy or val
+                    elif isinstance(val, str):
+                        busy = busy or val.lower() in ("1", "true", "yes")
+                    elif isinstance(val, (int, float)):
+                        busy = busy or bool(val)
+                    break
+    except Exception:
+        pass
+
+    try:
+        act_resp = await client.get(
+            f"{cfg.url}/activities",
+            headers=_plex_headers(cfg.token),
+        )
+        if getattr(act_resp, "status_code", 200) < 400:
+            act_data = act_resp.json()
+            acts = (act_data or {}).get("MediaContainer", {}).get("Activity", []) or []
+            for act in acts:
+                if not isinstance(act, dict):
+                    continue
+                act_type = str(act.get("type") or "")
+                ctx = act.get("Context") if isinstance(act.get("Context"), dict) else {}
+                ctx_sid = str(ctx.get("librarySectionID") or "")
+                if act_type.startswith("library.update.section") and (
+                    not ctx_sid or ctx_sid == str(cfg.section_id)
+                ):
+                    saw_status = True
+                    busy = True
+                    break
+    except Exception:
+        pass
+
+    if not saw_status:
+        return None
+    return busy
+
+
 async def _refresh_and_empty_plex_trash(
     client: httpx.AsyncClient,
     cfg: PlexSyncConfig,
     wait_seconds: float = 3.0,
+    removed_suffixes: Optional[set[str]] = None,
+    keep_date: str = "",
+    timeout_seconds: float = 45.0,
 ) -> tuple[bool, str]:
-    """Trigger Plex rescan after removing old staging files, then empty section trash to clear red-trash entries."""
-    try:
-        refresh_resp = await client.get(
-            f"{cfg.url}/library/sections/{cfg.section_id}/refresh",
-            headers=_plex_headers(cfg.token),
-        )
-        status_code = getattr(refresh_resp, "status_code", 200)
-        if status_code >= 400:
-            return False, f"刷新返回 HTTP {status_code}"
-    except Exception as exc:
-        return False, f"刷新请求异常：{exc}"
+    """
+    Safely rescan Plex after moving old staging batches to `.trash/` and empty section trash:
+    1. Wait until any active scan on the target section finishes (prevents Plex from silently dropping `/refresh`).
+    2. Trigger `/refresh` (retrying if Plex ignores it) and poll until all removed tracks are either gone
+       or flagged with `deletedAt`.
+    3. Call `PUT /library/sections/{id}/emptyTrash` and verify the removed/deleted managed tracks are actually gone.
+    """
+    target_suffixes = {s.replace("\\", "/").lower() for s in (removed_suffixes or set()) if s}
+    poll_step = 1.0 if timeout_seconds >= 6 else 0.1
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + max(1.0, timeout_seconds)
 
-    if wait_seconds > 0:
-        await asyncio.sleep(wait_seconds)
+    # Step 1: Wait for any in-flight scan/analysis activity on this section to finish first
+    while loop.time() < deadline:
+        scanning = await _is_plex_section_scanning(client, cfg)
+        if not scanning:
+            break
+        await asyncio.sleep(poll_step)
 
-    try:
-        trash_resp = await client.put(
-            f"{cfg.url}/library/sections/{cfg.section_id}/emptyTrash",
-            headers=_plex_headers(cfg.token),
-        )
-        status_code = getattr(trash_resp, "status_code", 200)
-        if status_code >= 400:
-            return False, f"清空回收站返回 HTTP {status_code}"
-        return True, ""
-    except Exception as exc:
-        return False, f"清空回收站异常：{exc}"
+    # Step 2: Check current tracks and trigger refresh (up to 3 attempts if Plex ignores while settling)
+    async def _inspect_tracks() -> tuple[bool, int, int]:
+        """Returns (ok, pending_unmarked_count, pending_deleted_count)."""
+        try:
+            tracks = await _fetch_section_tracks(client, cfg)
+        except Exception:
+            return False, 0, 0
+        unmarked = 0
+        deleted = 0
+        for m in tracks:
+            if not isinstance(m, dict):
+                continue
+            is_removed_match = _track_matches_suffix(m, target_suffixes)
+            is_stale_deleted = _track_is_deleted_managed_old_batch(m, cfg.staging_subdir, keep_date)
+            if is_removed_match:
+                if m.get("deletedAt"):
+                    deleted += 1
+                else:
+                    unmarked += 1
+            elif is_stale_deleted:
+                deleted += 1
+        return True, unmarked, deleted
+
+    # Fast path: if no removed_suffixes and we already inspect, check whether any work is needed
+    ok_read, unmarked_cnt, deleted_cnt = await _inspect_tracks()
+    if ok_read and target_suffixes and unmarked_cnt > 0 or not ok_read or (not target_suffixes and deleted_cnt == 0):
+        refresh_attempts = 0
+        max_refresh_attempts = 3
+        last_refresh_at = 0.0
+        min_retry_gap = 4.0 if timeout_seconds >= 6 else 0.25
+
+        while True:
+            now = loop.time()
+            scanning = await _is_plex_section_scanning(client, cfg)
+            can_send_refresh = (
+                refresh_attempts < max_refresh_attempts
+                and not scanning
+                and (refresh_attempts == 0 or (now - last_refresh_at) >= min_retry_gap)
+            )
+            if can_send_refresh:
+                try:
+                    refresh_resp = await client.get(
+                        f"{cfg.url}/library/sections/{cfg.section_id}/refresh",
+                        headers=_plex_headers(cfg.token),
+                    )
+                    status_code = getattr(refresh_resp, "status_code", 200)
+                    if status_code >= 400:
+                        return False, f"刷新返回 HTTP {status_code}"
+                except Exception as exc:
+                    return False, f"刷新请求异常：{exc}"
+                refresh_attempts += 1
+                last_refresh_at = loop.time()
+
+            sleep_for = poll_step if ok_read and target_suffixes else max(0.0, min(wait_seconds, deadline - loop.time()))
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
+
+            if not ok_read or not target_suffixes:
+                # Minimal server/mock without track listing or no specific removed files: single refresh + wait
+                break
+
+            ok_read, unmarked_cnt, deleted_cnt = await _inspect_tracks()
+            scanning_after = await _is_plex_section_scanning(client, cfg)
+            if ok_read and unmarked_cnt == 0 and not scanning_after:
+                break
+            if loop.time() >= deadline:
+                break
+            if not ok_read:
+                break
+
+    # Step 3: Empty section trash (retry once if removed tracks remain after first call)
+    for trash_try in range(2):
+        try:
+            trash_resp = await client.put(
+                f"{cfg.url}/library/sections/{cfg.section_id}/emptyTrash",
+                headers=_plex_headers(cfg.token),
+            )
+            status_code = getattr(trash_resp, "status_code", 200)
+            if status_code >= 400:
+                return False, f"清空回收站返回 HTTP {status_code}"
+        except Exception as exc:
+            return False, f"清空回收站异常：{exc}"
+
+        ok_verify, left_unmarked, left_deleted = await _inspect_tracks()
+        if not ok_verify:
+            return True, ""
+        if left_unmarked == 0 and left_deleted == 0:
+            return True, ""
+        if trash_try == 0 and left_deleted > 0:
+            await asyncio.sleep(poll_step)
+            continue
+        left_total = left_unmarked + left_deleted
+        if left_unmarked > 0:
+            return False, f"Plex 扫描未及时标记旧批次失效（待标记 {left_unmarked} 首，待清空 {left_deleted} 首）"
+        return False, f"清空回收站后仍残留 {left_total} 首旧批次曲目"
+
+    return False, "清空回收站未完全清除旧批次曲目"
 
 
 async def _load_pending_delete_playlists(session) -> list[dict[str, str]]:
@@ -1355,16 +1549,22 @@ async def sync_daily_to_plex(
                     else:
                         _sync_state.stage = "cleaning"
                         _sync_state.message = "正在将往期未收藏的受管临时文件移入可恢复区..."
-                        cleaned = _cleanup_old_staging_dirs(
+                        cleaned, removed_suffixes = _cleanup_old_staging_dirs_with_paths(
                             staging_root, keep_date=batch_date, exclude_paths=matched_plex_paths
                         )
                         trash_root = staging_root / STAGING_TRASH_DIR
                         if cleaned > 0 or trash_root.exists():
                             _ensure_trash_plexignore(trash_root)
-                            _sync_state.message = "正在通知 Plex 重新扫描并清空回收站残留..."
+                            _sync_state.message = "正在等待 Plex 扫描完成并清空回收站残留..."
                             wait_sec = 3.0 if scan_wait_seconds >= 6 else 0.15
+                            timeout_sec = max(30.0, float(scan_wait_seconds)) if scan_wait_seconds >= 6 else 1.5
                             plex_trash_emptied, plex_trash_error = await _refresh_and_empty_plex_trash(
-                                client, cfg, wait_seconds=wait_sec
+                                client,
+                                cfg,
+                                wait_seconds=wait_sec,
+                                removed_suffixes=removed_suffixes,
+                                keep_date=batch_date,
+                                timeout_seconds=timeout_sec,
                             )
 
                 partial_success = (not old_playlist_deleted) or (not promote_ok)
