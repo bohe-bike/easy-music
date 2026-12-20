@@ -24,6 +24,7 @@ from app.providers.registry import registry
 from app.services.downloader import download_manager
 from app.services.library import scan_music_library
 from app.services.parser import sync_monitor
+from app.services.plex_style_playlists import load_style_config, sync_style_playlists
 from app.services.plex_sync import load_plex_config, sync_daily_to_plex
 from app.services.recommend import get_daily_recommendations
 
@@ -69,6 +70,16 @@ async def _scheduled_plex_daily_sync() -> None:
             print(f"[Easy Music] Plex daily sync failed: {exc}")
 
 
+async def _scheduled_plex_style_sync() -> None:
+    cfg = await load_plex_config()
+    scfg = await load_style_config()
+    if cfg.url and cfg.token and scfg.get("auto_sync"):
+        try:
+            await sync_style_playlists(trigger="scheduled")
+        except Exception as exc:
+            print(f"[Easy Music] Plex style playlist sync failed: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
@@ -91,6 +102,7 @@ async def lifespan(app: FastAPI):
     # Background scheduled jobs
     scheduler.add_job(get_daily_recommendations, "cron", hour=6, minute=0, id="daily_recommend_0600", replace_existing=True)
     scheduler.add_job(_scheduled_plex_daily_sync, "cron", hour=6, minute=5, id="plex_daily_sync_0605", replace_existing=True)
+    scheduler.add_job(_scheduled_plex_style_sync, "cron", hour=6, minute=15, id="plex_style_sync_0615", replace_existing=True)
     scheduler.add_job(_scheduled_monitor_sync, "interval", minutes=10, id="monitor_sync", replace_existing=True)
     scheduler.add_job(_scheduled_qq_refresh, "interval", hours=12, id="qq_cookie_refresh", replace_existing=True)
     scheduler.start()

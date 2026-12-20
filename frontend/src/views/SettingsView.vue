@@ -732,6 +732,80 @@
           </button>
         </div>
       </div>
+
+      <!-- Daily Rule-Based Style Playlists -->
+      <div class="pt-4 mt-2 space-y-3" style="border-top: 1px solid var(--border-subtle)">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold">Plex 风格播放列表（严格按规则重建）</h3>
+            <p class="text-[11px] mt-0.5" style="color: var(--text-secondary)">
+              自动扫描主音乐库（跳过每日推荐暂存与失效条目），按流派/语种/艺人规则重建 14 个风格歌单
+            </p>
+          </div>
+          <label class="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+            <span style="color: var(--text-secondary)">每天 06:15 自动重建</span>
+            <input v-model="plexStyleForm.auto_sync" @change="savePlexStyleConfig" type="checkbox" class="w-4 h-4" />
+          </label>
+        </div>
+
+        <div
+          v-if="plexStyleStatus.running || plexStyleStatus.message"
+          class="p-3 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs"
+          style="background: var(--bg-app); border: 1px solid var(--border-subtle)"
+        >
+          <span :style="{ color: plexStyleStatus.error ? 'var(--danger)' : 'var(--text-primary)' }">
+            {{ plexStyleStatus.message }}
+          </span>
+          <span v-if="plexStyleStatus.last_sync_at" class="text-[11px]" style="color: var(--text-muted)">
+            最近重建：{{ plexStyleStatus.last_sync_at }}
+          </span>
+        </div>
+
+        <div
+          v-if="plexStylePreview && plexStylePreview.playlists?.length"
+          class="p-3 rounded-xl space-y-2 text-[11px]"
+          style="background: var(--bg-app); border: 1px solid var(--border-subtle)"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2" style="color: var(--text-secondary)">
+            <span>预览：主库有效 {{ plexStylePreview.alive_tracks }} 首（跳过暂存 {{ plexStylePreview.skipped_daily }} · 失效 {{ plexStylePreview.skipped_deleted }}）</span>
+            <button type="button" @click="plexStylePreview = null" class="underline">收起</button>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1.5">
+            <div
+              v-for="item in plexStylePreview.playlists"
+              :key="item.name"
+              class="px-2 py-1.5 rounded-lg"
+              style="background: var(--bg-panel)"
+            >
+              <div class="font-medium truncate">{{ item.name }}</div>
+              <div style="color: var(--text-muted)">
+                {{ item.old_count }} → {{ item.new_count }}
+                <span v-if="item.added_count" style="color: var(--accent)"> +{{ item.added_count }}</span>
+                <span v-if="item.removed_count" style="color: var(--amber)"> -{{ item.removed_count }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            @click="loadPlexStylePreview"
+            :disabled="loadingStylePreview || plexStyleStatus.running"
+            class="btn-ghost px-3.5 py-2 text-xs"
+          >
+            {{ loadingStylePreview ? "检查中..." : "预览风格变更" }}
+          </button>
+          <button
+            type="button"
+            @click="triggerPlexStyleSync"
+            :disabled="plexStyleStatus.running"
+            class="btn-primary px-4 py-2 text-xs"
+          >
+            {{ plexStyleStatus.running ? "正在重建..." : "立即按规则重建风格歌单" }}
+          </button>
+        </div>
+      </div>
     </section>
 
     <!-- Unified QR Login Modal (Mobile-safe z-[60] bottom sheet) -->
@@ -853,6 +927,19 @@ const plexStatus = reactive({
   error: "",
 });
 let plexPollTimer: number | undefined;
+
+const plexStyleForm = reactive({ auto_sync: false, section_id: "" });
+const plexStyleStatus = reactive({
+  running: false,
+  stage: "idle",
+  message: "",
+  last_sync_at: "",
+  last_result: {} as Record<string, any>,
+  error: "",
+});
+const plexStylePreview = ref<any>(null);
+const loadingStylePreview = ref(false);
+let plexStylePollTimer: number | undefined;
 
 const qrModal = reactive({ open: false, source: "", mode: "default", key: "", image: "", statusText: "" });
 let qrTimer: number | undefined;
@@ -1168,6 +1255,84 @@ async function triggerPlexSync(allowPartial = false) {
   }
 }
 
+async function loadPlexStyleConfig() {
+  try {
+    const res = await api.get("/api/plex/styles/config");
+    if (res?.config) {
+      plexStyleForm.auto_sync = Boolean(res.config.auto_sync);
+      plexStyleForm.section_id = res.config.section_id || "";
+    }
+    if (res?.status) {
+      Object.assign(plexStyleStatus, res.status);
+      if (plexStyleStatus.running) startPlexStylePolling();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function savePlexStyleConfig() {
+  try {
+    const res = await api.put("/api/plex/styles/config", {
+      auto_sync: plexStyleForm.auto_sync,
+      section_id: plexStyleForm.section_id,
+    });
+    if (res?.config) {
+      plexStyleForm.auto_sync = Boolean(res.config.auto_sync);
+      plexStyleForm.section_id = res.config.section_id || "";
+    }
+    app.notify("风格歌单自动重建配置已保存", "success");
+  } catch (e: any) {
+    app.notify(e?.message || "保存风格歌单配置失败", "error");
+  }
+}
+
+async function loadPlexStylePreview() {
+  loadingStylePreview.value = true;
+  try {
+    plexStylePreview.value = await api.get("/api/plex/styles/preview");
+  } catch (e: any) {
+    app.notify(e?.message || "预览失败", "error");
+  } finally {
+    loadingStylePreview.value = false;
+  }
+}
+
+function startPlexStylePolling() {
+  if (plexStylePollTimer) return;
+  plexStylePollTimer = window.setInterval(async () => {
+    try {
+      const st = await api.get("/api/plex/styles/status");
+      Object.assign(plexStyleStatus, st);
+      if (!st.running) {
+        clearInterval(plexStylePollTimer);
+        plexStylePollTimer = undefined;
+        plexStylePreview.value = null;
+        if (st.error) {
+          app.notify(`风格歌单重建部分失败：${st.error}`, "error");
+        } else if (st.message) {
+          app.notify(st.message, "success");
+        }
+      }
+    } catch {
+      clearInterval(plexStylePollTimer);
+      plexStylePollTimer = undefined;
+    }
+  }, 1500);
+}
+
+async function triggerPlexStyleSync() {
+  try {
+    const res = await api.post("/api/plex/styles/sync");
+    if (res?.status) Object.assign(plexStyleStatus, res.status);
+    plexStyleStatus.running = true;
+    startPlexStylePolling();
+    app.notify("已开始后台按规则重建 Plex 风格歌单", "info");
+  } catch (e: any) {
+    app.notify(e?.message || "启动重建失败", "error");
+  }
+}
+
 async function saveOverseasProxy() {
   const res = await api.put("/api/settings", {
     overseas_proxy_mode: form.overseas_proxy_mode,
@@ -1204,7 +1369,7 @@ async function saveSecurity() {
 }
 
 onMounted(async () => {
-  await Promise.all([app.fetchSources(), loadSettings(), loadPlexConfig()]);
+  await Promise.all([app.fetchSources(), loadSettings(), loadPlexConfig(), loadPlexStyleConfig()]);
   for (const s of app.sources) {
     draftUrls[s.name] = s.api_base_url || "";
   }
@@ -1213,5 +1378,6 @@ onMounted(async () => {
 onUnmounted(() => {
   if (qrTimer) clearInterval(qrTimer);
   if (plexPollTimer) clearInterval(plexPollTimer);
+  if (plexStylePollTimer) clearInterval(plexStylePollTimer);
 });
 </script>

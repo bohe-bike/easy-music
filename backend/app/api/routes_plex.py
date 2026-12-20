@@ -7,6 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.core.auth import require_auth
+from app.services.plex_style_playlists import (
+    get_style_sync_status,
+    load_style_config,
+    preview_style_playlists,
+    save_style_config,
+    sync_style_playlists,
+)
 from app.services.plex_sync import (
     get_plex_sync_status,
     load_plex_config,
@@ -94,3 +101,50 @@ async def trigger_plex_sync(allow_partial: bool = False):
 @router.get("/status", dependencies=[Depends(require_auth)])
 async def plex_status():
     return get_plex_sync_status()
+
+
+class PlexStyleConfigUpdateRequest(BaseModel):
+    auto_sync: Optional[bool] = None
+    section_id: Optional[str] = None
+
+
+@router.get("/styles/config", dependencies=[Depends(require_auth)])
+async def get_plex_style_config():
+    return {
+        "config": await load_style_config(),
+        "status": get_style_sync_status(),
+    }
+
+
+@router.put("/styles/config", dependencies=[Depends(require_auth)])
+async def update_plex_style_config(payload: PlexStyleConfigUpdateRequest):
+    cfg = await save_style_config(payload.model_dump(exclude_none=True))
+    return {
+        "config": cfg,
+        "status": get_style_sync_status(),
+    }
+
+
+@router.get("/styles/preview", dependencies=[Depends(require_auth)])
+async def plex_style_preview(section_id: str = ""):
+    try:
+        return await preview_style_playlists(section_id=section_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/styles/sync", dependencies=[Depends(require_auth)])
+async def trigger_plex_style_sync(section_id: str = ""):
+    st = get_style_sync_status()
+    if st.get("running"):
+        raise HTTPException(status_code=409, detail="Plex 风格歌单正在重建中，请稍候")
+    cfg = await load_plex_config()
+    if not cfg.url or not cfg.token:
+        raise HTTPException(status_code=400, detail="请先填写并保存 Plex 地址和 Token")
+    asyncio.create_task(sync_style_playlists(trigger="manual", section_id=section_id))
+    return {"started": True, "status": get_style_sync_status()}
+
+
+@router.get("/styles/status", dependencies=[Depends(require_auth)])
+async def plex_style_status():
+    return get_style_sync_status()
