@@ -32,6 +32,7 @@ DEFAULT_STAGING_SUBDIR = "_DailyRecommend"
 DEFAULT_PLAYLIST_NAME = "今日每日推荐"
 STAGING_MARKER_FILE = ".easy_music_plex_staging.json"
 BATCH_MANIFEST_FILE = ".easy_music_batch.json"
+STAGING_PREP_DIR = ".staging"
 STAGING_TRASH_DIR = ".trash"
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]+$")
 _AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".ape", ".alac"}
@@ -349,29 +350,36 @@ async def _fetch_cover_bytes(cover_url: str) -> Optional[bytes]:
 async def _materialize_rec_track(
     rec: DailyRecommendation,
     pos_1based: int,
-    batch_dir: Path,
+    work_dir: Path,
     quality: str,
     local_match: Optional[LibraryTrack],
+    reuse_dir: Optional[Path] = None,
 ) -> tuple[Optional[Path], str]:
     """
-    Ensure a daily recommendation track exists inside `batch_dir`.
+    Ensure a daily recommendation track exists inside `work_dir` (or already in `reuse_dir`).
+    Writes all new/linked files into `work_dir` (typically `.staging/<date>` protected by `.plexignore`)
+    so Plex never scans half-finished batches prematurely.
     Returns (file_path, status) where status is 'reused' | 'linked_local' | 'downloaded' | 'failed'.
     """
     safe_artist = sanitize_filename(rec.artist.split("&")[0].split("/")[0].strip() if rec.artist else "群星", "群星")
     safe_title = sanitize_filename(rec.title, f"Track_{pos_1based}")
     stem_prefix = f"{pos_1based:02d} - {safe_artist} - {safe_title}"
 
-    # Check if already materialized in today's batch dir
-    for ext in _AUDIO_EXTS:
-        existing = batch_dir / f"{stem_prefix}{ext}"
-        if existing.exists() and existing.stat().st_size > 16384:
-            return existing, "reused"
+    # Check if already materialized in work_dir or already-published reuse_dir
+    search_dirs = [work_dir]
+    if reuse_dir is not None and reuse_dir != work_dir and reuse_dir.exists():
+        search_dirs.append(reuse_dir)
+    for d in search_dirs:
+        for ext in _AUDIO_EXTS:
+            existing = d / f"{stem_prefix}{ext}"
+            if existing.exists() and existing.stat().st_size > 16384:
+                return existing, "reused"
 
-    # If already in local library, hard-link (or copy) into staging dir so standalone Plex libraries see all 25 tracks
+    # If already in local library, hard-link (or copy) into work_dir so standalone Plex libraries see all tracks
     if local_match:
         src_fp = Path(settings.music_dir) / local_match.rel_path
         if src_fp.exists():
-            dst_fp = batch_dir / f"{stem_prefix}{src_fp.suffix.lower()}"
+            dst_fp = work_dir / f"{stem_prefix}{src_fp.suffix.lower()}"
             try:
                 os.link(src_fp, dst_fp)
             except OSError:
@@ -386,7 +394,7 @@ async def _materialize_rec_track(
                         shutil.copy2(src_lrc, dst_lrc)
             return dst_fp, "linked_local"
 
-    # Download cross-source full audio
+    # Download cross-source full audio into work_dir
     stream_res, _ = await resolve_cross_source_stream(
         source=rec.source,
         song_id=rec.song_id,
@@ -403,7 +411,7 @@ async def _materialize_rec_track(
     ext = (stream_res.audio_format or "mp3").lstrip(".").lower()
     if f".{ext}" not in _AUDIO_EXTS:
         ext = "mp3"
-    part_path = batch_dir / f"{stem_prefix}.{ext}.part"
+    part_path = work_dir / f"{stem_prefix}.{ext}.part"
 
     try:
         is_ov = (stream_res.resolved_source or rec.source) == "ytmusic"
@@ -426,7 +434,7 @@ async def _materialize_rec_track(
             return None, "failed"
 
         real_ext = (ver_info.get("format") or ext).lstrip(".").lower()
-        final_path = batch_dir / f"{stem_prefix}.{real_ext}"
+        final_path = work_dir / f"{stem_prefix}.{real_ext}"
         part_path.replace(final_path)
 
         # Fetch cover & lyric and write clean tags so Plexamp displays rich metadata & synced lyrics
@@ -516,6 +524,8 @@ async def _promote_rated_staging_tracks(
             if subdir_token not in norm_fp and subdir_token_win not in raw_fp:
                 continue
             rel_after = norm_fp.split(subdir_token, 1)[1].lstrip("/") if subdir_token in norm_fp else raw_fp.split(subdir_token_win, 1)[1].lstrip("\\").replace("\\", "/")
+            if rel_after.startswith(f"{STAGING_PREP_DIR}/") or rel_after.startswith(f"{STAGING_TRASH_DIR}/"):
+                continue
             local_file = staging_root / rel_after
             if not local_file.exists():
                 continue
@@ -617,7 +627,7 @@ def _cleanup_old_staging_dirs_with_paths(
     if trash_root.exists():
         _ensure_trash_plexignore(trash_root)
     for child in list(staging_root.iterdir()):
-        if child.name in (keep_date, STAGING_TRASH_DIR, STAGING_MARKER_FILE):
+        if child.name in (keep_date, STAGING_TRASH_DIR, STAGING_PREP_DIR, STAGING_MARKER_FILE):
             continue
         if not child.is_dir():
             continue
@@ -658,6 +668,37 @@ def _cleanup_old_staging_dirs_with_paths(
                     child.rmdir()
         except Exception:
             continue
+
+    # Also move stale managed incomplete batches inside `.staging/` (other than keep_date) to `.trash/`
+    prep_root = staging_root / STAGING_PREP_DIR
+    if prep_root.exists() and prep_root.is_dir():
+        _ensure_plexignore(prep_root)
+        for child in list(prep_root.iterdir()):
+            if child.name in (keep_date, ".plexignore") or not child.is_dir():
+                continue
+            manifest = _load_batch_manifest(child)
+            if manifest is None:
+                continue
+            entries = manifest.get("entries") or {}
+            batch_trash = trash_root / f"staging-{child.name}"
+            try:
+                for fname, entry in list(entries.items()):
+                    tracked_files = list(entry.get("files") or [fname]) if isinstance(entry, dict) else [fname]
+                    for rel_name in tracked_files:
+                        src = child / rel_name
+                        if src.exists() and src.is_file():
+                            _ensure_trash_plexignore(trash_root)
+                            batch_trash.mkdir(parents=True, exist_ok=True)
+                            dst = _non_colliding_path(batch_trash / src.name)
+                            shutil.move(str(src), str(dst))
+                            if src.suffix.lower() in _AUDIO_EXTS:
+                                removed += 1
+                (child / BATCH_MANIFEST_FILE).unlink(missing_ok=True)
+                if not any(child.iterdir()):
+                    child.rmdir()
+            except Exception:
+                continue
+
     return removed, removed_suffixes
 
 
@@ -672,15 +713,74 @@ def _cleanup_old_staging_dirs(
     return removed
 
 
+def _ensure_plexignore(dir_path: Path) -> None:
+    """Ensure `.plexignore` containing `*` exists inside `dir_path` before writing any media files."""
+    dir_path.mkdir(parents=True, exist_ok=True)
+    ignore_file = dir_path / ".plexignore"
+    if not ignore_file.exists():
+        ignore_file.write_text("*\n", encoding="utf-8")
+
+
 def _ensure_trash_plexignore(trash_root: Path) -> None:
     """Ensure `.trash/.plexignore` exists so Plex never scans recoverable old batches back into the library."""
     try:
-        trash_root.mkdir(parents=True, exist_ok=True)
-        ignore_file = trash_root / ".plexignore"
-        if not ignore_file.exists():
-            ignore_file.write_text("*\n", encoding="utf-8")
+        _ensure_plexignore(trash_root)
     except Exception:
         pass
+
+
+def _publish_work_dir_to_batch_dir(
+    work_dir: Path,
+    batch_dir: Path,
+    batch_date: str,
+    manifest_entries: dict[str, Any],
+    ordered_files: list[Optional[Path]],
+) -> list[Optional[Path]]:
+    """
+    Promote verified files from isolated `.staging/<date>` into Plex-visible `<date>/`.
+    - When `batch_dir` does not exist yet: saves manifest and atomically renames the directory (`work_dir.replace(batch_dir)`).
+    - When `batch_dir` already exists (e.g. completing a previous partial batch): moves only newly prepared files
+      from `work_dir` into `batch_dir`, merges the manifest, and removes empty `work_dir`.
+    """
+    # Remove any stray incomplete `.part` files before exposing work_dir to Plex
+    for stray_part in list(work_dir.glob("*.part")):
+        stray_part.unlink(missing_ok=True)
+
+    _save_batch_manifest(work_dir, batch_date, manifest_entries)
+
+    if not batch_dir.exists():
+        try:
+            work_dir.replace(batch_dir)
+            return [batch_dir / fp.name if fp is not None else None for fp in ordered_files]
+        except OSError:
+            batch_dir.mkdir(parents=True, exist_ok=True)
+
+    # Merge into existing batch_dir without overwriting already-published files
+    updated_ordered: list[Optional[Path]] = []
+    for fp in ordered_files:
+        if fp is None:
+            updated_ordered.append(None)
+            continue
+        if fp.parent == batch_dir:
+            updated_ordered.append(fp)
+            continue
+        dst_fp = batch_dir / fp.name
+        if not dst_fp.exists() and fp.exists():
+            shutil.move(str(fp), str(dst_fp))
+        src_lrc = fp.with_suffix(".lrc")
+        dst_lrc = dst_fp.with_suffix(".lrc")
+        if src_lrc.exists() and not dst_lrc.exists():
+            shutil.move(str(src_lrc), str(dst_lrc))
+        updated_ordered.append(dst_fp)
+
+    _save_batch_manifest(batch_dir, batch_date, manifest_entries)
+    (work_dir / BATCH_MANIFEST_FILE).unlink(missing_ok=True)
+    try:
+        if work_dir.exists() and not any(work_dir.iterdir()):
+            work_dir.rmdir()
+    except OSError:
+        pass
+    return updated_ordered
 
 
 def _track_matches_suffix(meta: dict[str, Any], target_suffixes: set[str]) -> bool:
@@ -1376,11 +1476,25 @@ async def sync_daily_to_plex(
                 if not recs:
                     raise RuntimeError("今日暂无每日推荐曲目，请先确认主曲库不为空")
 
-                # 4. Materialize files concurrently into /music/{staging_subdir}/{batch_date}/ and record manifest
+                # 4. Materialize files concurrently into isolated `.staging/<batch_date>/` (protected by `.plexignore`)
+                # so Plex NEVER prematurely scans an incomplete batch before completeness verification passes.
+                prep_root = staging_root / STAGING_PREP_DIR
+                _ensure_plexignore(prep_root)
+                work_dir = prep_root / batch_date
+                work_dir.mkdir(parents=True, exist_ok=True)
                 batch_dir = staging_root / batch_date
-                batch_dir.mkdir(parents=True, exist_ok=True)
-                existing_manifest = _load_batch_manifest(batch_dir) or {"entries": {}}
-                manifest_entries: dict[str, Any] = dict(existing_manifest.get("entries") or {})
+
+                pub_manifest = (_load_batch_manifest(batch_dir) or {"entries": {}}) if batch_dir.exists() else {"entries": {}}
+                work_manifest = _load_batch_manifest(work_dir) or {"entries": {}}
+                manifest_entries: dict[str, Any] = dict(pub_manifest.get("entries") or {})
+                for k, v in (work_manifest.get("entries") or {}).items():
+                    if k in manifest_entries and isinstance(manifest_entries[k], dict) and isinstance(v, dict):
+                        merged = dict(v)
+                        merged["promoted"] = bool(manifest_entries[k].get("promoted") or v.get("promoted"))
+                        merged["library_track_id"] = manifest_entries[k].get("library_track_id") or v.get("library_track_id")
+                        manifest_entries[k] = merged
+                    else:
+                        manifest_entries[k] = v
 
                 _sync_state.stage = "downloading"
                 _sync_state.total = len(recs)
@@ -1397,9 +1511,10 @@ async def sync_daily_to_plex(
                         fp, st = await _materialize_rec_track(
                             rec_item,
                             idx + 1,
-                            batch_dir,
+                            work_dir,
                             cfg.quality,
                             loc_match,
+                            reuse_dir=batch_dir if batch_dir.exists() else None,
                         )
                         ordered_files[idx] = fp
                         if fp is not None:
@@ -1431,7 +1546,7 @@ async def sync_daily_to_plex(
                         _sync_state.message = f"正在准备今日推荐音频 ({_sync_state.progress}/{len(recs)})..."
 
                 await asyncio.gather(*(_worker(i, r) for i, r in enumerate(recs)))
-                _save_batch_manifest(batch_dir, batch_date, manifest_entries)
+                _save_batch_manifest(work_dir, batch_date, manifest_entries)
 
                 ready_files = [fp for fp in ordered_files if fp is not None]
                 if not ready_files:
@@ -1449,9 +1564,27 @@ async def sync_daily_to_plex(
                         "verified_in_playlist": 0,
                         "auto_cleanup": cfg.auto_cleanup,
                     }
-                    raise RuntimeError(
-                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，缺失 {len(recs) - len(ready_files)} 首），已保留旧歌单并暂停清理（如需发布部分结果请显式启用 allow_partial）"
+                    isolation_note = (
+                        f"已隔离在 {STAGING_PREP_DIR}/{batch_date}（未暴露给 Plex）"
+                        if not batch_dir.exists()
+                        else f"新增待补曲目已隔离在 {STAGING_PREP_DIR}/{batch_date}"
                     )
+                    raise RuntimeError(
+                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，缺失 {len(recs) - len(ready_files)} 首），"
+                        f"{isolation_note}，已保留旧歌单并暂停清理（如需发布部分结果请显式启用 allow_partial）"
+                    )
+
+                # All required tracks are ready (or allow_partial=True): atomically expose batch_dir to Plex!
+                _sync_state.stage = "publishing"
+                _sync_state.message = f"音频校验通过，正在将今日批次 ({len(ready_files)} 首) 移出暂存隔离区..."
+                ordered_files = _publish_work_dir_to_batch_dir(
+                    work_dir=work_dir,
+                    batch_dir=batch_dir,
+                    batch_date=batch_date,
+                    manifest_entries=manifest_entries,
+                    ordered_files=ordered_files,
+                )
+                ready_files = [fp for fp in ordered_files if fp is not None]
 
                 # 5. Trigger Plex scan and wait for tracks to appear
                 _sync_state.stage = "scanning_plex"
@@ -1499,7 +1632,8 @@ async def sync_daily_to_plex(
 
                     if matched_in_plex >= len(ready_files) and len(ready_files) > 0:
                         break
-                    if matched_in_plex > 0 and matched_in_plex == prev_matched:
+                    scanning_now = await _is_plex_section_scanning(client, cfg)
+                    if matched_in_plex > 0 and matched_in_plex == prev_matched and not scanning_now:
                         stable_rounds += 1
                         if stable_rounds >= 3:
                             break
@@ -1512,10 +1646,23 @@ async def sync_daily_to_plex(
                 if not matched_keys:
                     raise RuntimeError("Plex 未扫描到今日批次路径下的新音频，已保留旧歌单并跳过清理")
 
-                if matched_in_plex < len(ready_files):
-                    missing_cnt = len(ready_files) - matched_in_plex
+                plex_unscanned = len(ready_files) - matched_in_plex
+                if plex_unscanned > 0 and not allow_partial:
+                    _sync_state.last_result = {
+                        "ok": False,
+                        "partial_prepare_blocked": False,
+                        "partial_scan_blocked": True,
+                        "batch_date": batch_date,
+                        "total": len(recs),
+                        "prepared": len(ready_files),
+                        "failed": failed,
+                        "plex_unscanned": plex_unscanned,
+                        "matched_in_plex": matched_in_plex,
+                        "verified_in_playlist": 0,
+                        "auto_cleanup": cfg.auto_cleanup,
+                    }
                     raise RuntimeError(
-                        f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {missing_cnt} 首），已保留旧歌单并跳过清理"
+                        f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {plex_unscanned} 首），已保留旧歌单并跳过清理（如需发布已扫入歌曲请显式启用 allow_partial）"
                     )
 
                 # 6. Safely create/verify new managed Plex playlist BEFORE removing old managed playlist (P0, P1)
@@ -1580,6 +1727,8 @@ async def sync_daily_to_plex(
                     details_parts.append("复用已验证歌单")
                 if failed:
                     details_parts.append(f"失败 {failed}")
+                if plex_unscanned > 0:
+                    details_parts.append(f"Plex 未扫入 {plex_unscanned}")
                 if promoted:
                     details_parts.append(f"留存主库 {promoted}")
                 if cleaned:
@@ -1603,6 +1752,7 @@ async def sync_daily_to_plex(
                     "ok": sync_ok,
                     "partial_success": partial_success,
                     "partial_prepare_blocked": False,
+                    "partial_scan_blocked": False,
                     "batch_date": batch_date,
                     "total": len(recs),
                     "prepared": len(ready_files),
@@ -1610,6 +1760,7 @@ async def sync_daily_to_plex(
                     "linked_local": linked_local,
                     "reused": reused,
                     "failed": failed,
+                    "plex_unscanned": plex_unscanned,
                     "promoted": promoted,
                     "promote_ok": promote_ok,
                     "cleaned": cleaned,

@@ -682,20 +682,24 @@
           </span>
         </div>
         <div
-          v-if="!plexStatus.running && plexStatus.last_result?.partial_prepare_blocked"
+          v-if="!plexStatus.running && (plexStatus.last_result?.partial_prepare_blocked || plexStatus.last_result?.partial_scan_blocked)"
           class="p-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2"
           style="background: var(--amber-soft); color: var(--amber)"
         >
           <div class="space-y-0.5 text-[11px]">
-            <div class="font-medium">
+            <div v-if="plexStatus.last_result?.partial_scan_blocked" class="font-medium">
+              Plex 扫描不完整：已扫入 {{ plexStatus.last_result.matched_in_plex }}/{{ plexStatus.last_result.prepared }} 首，缺失
+              {{ plexStatus.last_result.plex_unscanned ?? Math.max(0, (plexStatus.last_result.prepared || 0) - (plexStatus.last_result.matched_in_plex || 0)) }} 首
+            </div>
+            <div v-else class="font-medium">
               准备不完整：已准备 {{ plexStatus.last_result.prepared }}/{{ plexStatus.last_result.total }} 首，缺失
               {{ Math.max(0, (plexStatus.last_result.total || 0) - (plexStatus.last_result.prepared || 0)) }} 首
             </div>
             <div style="opacity: 0.9">
               {{
                 plexForm.auto_cleanup
-                  ? "仅发布已准备好的歌曲会替换旧歌单，并在成功后清理往期未收藏的旧批次文件（定时同步仍保持默认完整保护）。"
-                  : "仅发布已准备好的歌曲会替换旧歌单，当前已关闭自动清理，往期批次文件将保留（定时同步仍保持默认完整保护）。"
+                  ? "仅发布已准备/已扫入的歌曲会替换旧歌单，并在成功后清理往期未收藏的旧批次文件（定时同步仍保持默认完整保护）。"
+                  : "仅发布已准备/已扫入的歌曲会替换旧歌单，当前已关闭自动清理，往期批次文件将保留（定时同步仍保持默认完整保护）。"
               }}
             </div>
           </div>
@@ -705,7 +709,7 @@
             class="px-3 py-1.5 rounded-lg text-xs font-medium shrink-0"
             style="background: var(--bg-panel); color: var(--amber); border: 1px solid currentColor"
           >
-            仅发布已准备好的歌曲
+            {{ plexStatus.last_result?.partial_scan_blocked ? "仅发布已扫入的歌曲" : "仅发布已准备好的歌曲" }}
           </button>
         </div>
         <div v-if="plexStatus.running && plexStatus.total > 0" class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--bg-panel)">
