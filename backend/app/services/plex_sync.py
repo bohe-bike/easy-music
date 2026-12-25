@@ -7,12 +7,13 @@ import re
 import shutil
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
 import httpx
+from mutagen import File as MutagenFile
 from sqlalchemy import select
 
 from app.core.auth import get_setting_value, set_setting_value
@@ -30,11 +31,13 @@ from app.services.tagger import build_target_path, sanitize_filename, verify_aud
 
 DEFAULT_STAGING_SUBDIR = "_DailyRecommend"
 DEFAULT_PLAYLIST_NAME = "今日每日推荐"
+DEFAULT_TRASH_RETENTION_DAYS = 7
 STAGING_MARKER_FILE = ".easy_music_plex_staging.json"
 BATCH_MANIFEST_FILE = ".easy_music_batch.json"
 STAGING_PREP_DIR = ".staging"
 STAGING_TRASH_DIR = ".trash"
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]+$")
+_TRASH_DATE_DIR_RE = re.compile(r"^(?:staging-)?(\d{4}-\d{2}-\d{2})$")
 _AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".ape", ".alac"}
 
 
@@ -394,71 +397,79 @@ async def _materialize_rec_track(
                         shutil.copy2(src_lrc, dst_lrc)
             return dst_fp, "linked_local"
 
-    # Download cross-source full audio into work_dir
-    stream_res, _ = await resolve_cross_source_stream(
-        source=rec.source,
-        song_id=rec.song_id,
-        title=rec.title,
-        artist=rec.artist,
-        album=rec.album,
-        duration_ms=rec.duration_ms,
-        quality=quality,
-        use_cache=True,
-    )
-    if not stream_res or not stream_res.url or stream_res.is_trial:
-        return None, "failed"
-
-    ext = (stream_res.audio_format or "mp3").lstrip(".").lower()
-    if f".{ext}" not in _AUDIO_EXTS:
-        ext = "mp3"
-    part_path = work_dir / f"{stem_prefix}.{ext}.part"
-
-    try:
-        is_ov = (stream_res.resolved_source or rec.source) == "ytmusic"
-        client = await create_http_client(
-            overseas=is_ov,
-            url_hint=stream_res.url,
-            timeout=httpx.Timeout(20.0, read=120.0),
-            headers=dict(stream_res.headers or {}),
-        )
-        async with client:
-            async with client.stream("GET", stream_res.url, headers=dict(stream_res.headers or {})) as resp:
-                resp.raise_for_status()
-                with open(part_path, "wb") as f:
-                    async for chunk in resp.aiter_bytes(65536):
-                        f.write(chunk)
-
-        ok_ver, ver_info = await asyncio.to_thread(verify_audio_file, part_path, rec.duration_ms or 0)
-        if not ok_ver:
-            part_path.unlink(missing_ok=True)
-            return None, "failed"
-
-        real_ext = (ver_info.get("format") or ext).lstrip(".").lower()
-        final_path = work_dir / f"{stem_prefix}.{real_ext}"
-        part_path.replace(final_path)
-
-        # Fetch cover & lyric and write clean tags so Plexamp displays rich metadata & synced lyrics
-        cover_bytes, lrc_text = await asyncio.gather(
-            _fetch_cover_bytes(rec.cover_url),
-            _fetch_lyric_for_rec(rec, stream_res.resolved_source or rec.source, stream_res.resolved_song_id or rec.song_id),
-        )
-        await asyncio.to_thread(
-            write_audio_tags,
-            final_path,
+    # Download cross-source full audio into work_dir.
+    # If the primary stream yields a bad HTTP response or fails audio verification (e.g. a 6s
+    # copyright/VIP notice stub MP3 from Kuwo), automatically retry once with skip_primary=True.
+    for attempt_skip_primary in (False, True):
+        stream_res, _ = await resolve_cross_source_stream(
+            source=rec.source,
+            song_id=rec.song_id,
             title=rec.title,
             artist=rec.artist,
-            album=rec.album or "今日每日推荐",
-            track_number=str(pos_1based),
-            cover_bytes=cover_bytes,
-            lyric_text=lrc_text,
+            album=rec.album,
+            duration_ms=rec.duration_ms,
+            quality=quality,
+            skip_primary=attempt_skip_primary,
+            use_cache=not attempt_skip_primary,
         )
-        if lrc_text:
-            final_path.with_suffix(".lrc").write_text(lrc_text, encoding="utf-8")
+        if not stream_res or not stream_res.url or stream_res.is_trial:
+            if attempt_skip_primary:
+                return None, "failed"
+            continue
 
-        return final_path, "downloaded"
-    except Exception:
-        part_path.unlink(missing_ok=True)
-        return None, "failed"
+        ext = (stream_res.audio_format or "mp3").lstrip(".").lower()
+        if f".{ext}" not in _AUDIO_EXTS:
+            ext = "mp3"
+        part_path = work_dir / f"{stem_prefix}.{ext}.part"
+
+        try:
+            is_ov = (stream_res.resolved_source or rec.source) == "ytmusic"
+            client = await create_http_client(
+                overseas=is_ov,
+                url_hint=stream_res.url,
+                timeout=httpx.Timeout(15.0, read=45.0),
+                headers=dict(stream_res.headers or {}),
+            )
+            async with client:
+                async with client.stream("GET", stream_res.url, headers=dict(stream_res.headers or {})) as resp:
+                    resp.raise_for_status()
+                    with open(part_path, "wb") as f:
+                        async for chunk in resp.aiter_bytes(65536):
+                            f.write(chunk)
+
+            ok_ver, ver_info = await asyncio.to_thread(verify_audio_file, part_path, rec.duration_ms or 0)
+            if not ok_ver:
+                part_path.unlink(missing_ok=True)
+                continue
+
+            real_ext = (ver_info.get("format") or ext).lstrip(".").lower()
+            final_path = work_dir / f"{stem_prefix}.{real_ext}"
+            part_path.replace(final_path)
+
+            # Fetch cover & lyric and write clean tags so Plexamp displays rich metadata & synced lyrics
+            cover_bytes, lrc_text = await asyncio.gather(
+                _fetch_cover_bytes(rec.cover_url),
+                _fetch_lyric_for_rec(rec, stream_res.resolved_source or rec.source, stream_res.resolved_song_id or rec.song_id),
+            )
+            await asyncio.to_thread(
+                write_audio_tags,
+                final_path,
+                title=rec.title,
+                artist=rec.artist,
+                album=rec.album or "今日每日推荐",
+                track_number=str(pos_1based),
+                cover_bytes=cover_bytes,
+                lyric_text=lrc_text,
+            )
+            if lrc_text:
+                final_path.with_suffix(".lrc").write_text(lrc_text, encoding="utf-8")
+
+            return final_path, "downloaded"
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            continue
+
+    return None, "failed"
 
 
 # -------------------- Plex Library Matching, Promotion & Playlist Sync --------------------
@@ -479,6 +490,23 @@ def _extract_track_filepaths(meta: dict[str, Any]) -> list[str]:
             fp = part.get("file")
             if fp:
                 out.append(str(fp))
+    return out
+
+
+def _read_embedded_track_tags(file_path: Path) -> dict[str, str]:
+    """Read authoritative title/artist/album directly from the audio file's embedded tags."""
+    out: dict[str, str] = {}
+    try:
+        audio = MutagenFile(file_path, easy=True)
+        if audio and audio.tags:
+            for key in ("title", "artist", "album"):
+                val = audio.tags.get(key)
+                if val:
+                    s = str(val[0]).strip()
+                    if s:
+                        out[key] = s
+    except Exception:
+        pass
     return out
 
 
@@ -571,12 +599,25 @@ async def _promote_rated_staging_tracks(
                     _save_batch_manifest(batch_dir, manifest.get("batch_date", batch_dir.name), entries)
                     continue
 
-            # Genuine newly-downloaded staging track -> move into permanent main library once
+            # Genuine newly-downloaded staging track -> move into permanent main library once.
+            # Prefer embedded file tags -> manifest metadata -> Plex metadata (skipping bogus
+            # "Various Artists" / compilation album guesses created by Plex folder scanning).
+            embedded = _read_embedded_track_tags(local_file)
+            plex_artist = str(meta.get("originalTitle") or "").strip()
+            if not plex_artist:
+                gp = str(meta.get("grandparentTitle") or "").strip()
+                if gp and gp.lower() != "various artists":
+                    plex_artist = gp
+
+            eff_title = embedded.get("title") or str(entry.get("title") or "").strip() or title or local_file.stem
+            eff_artist = embedded.get("artist") or str(entry.get("artist") or "").strip() or plex_artist or "群星"
+            eff_album = embedded.get("album") or str(entry.get("album") or "").strip() or (album if not (album and str(meta.get("grandparentTitle") or "").strip().lower() == "various artists") else "") or "单曲"
+
             target = build_target_path(
                 settings.music_dir,
-                title=title or local_file.stem,
-                artist=artist or "群星",
-                album=album or "单曲",
+                title=eff_title,
+                artist=eff_artist,
+                album=eff_album,
                 ext=local_file.suffix.lstrip("."),
                 template=template,
             )
@@ -700,6 +741,39 @@ def _cleanup_old_staging_dirs_with_paths(
                 continue
 
     return removed, removed_suffixes
+
+
+def _cleanup_expired_trash_dirs(
+    trash_root: Path,
+    retention_days: int = DEFAULT_TRASH_RETENTION_DAYS,
+    ref_date_str: str = "",
+) -> int:
+    """Remove only date-named recoverable directories inside `.trash/` older than `retention_days`."""
+    if not trash_root.exists() or not trash_root.is_dir():
+        return 0
+    try:
+        ref_dt = datetime.strptime(ref_date_str, "%Y-%m-%d").date() if ref_date_str else datetime.now().date()
+    except ValueError:
+        ref_dt = datetime.now().date()
+    cutoff = ref_dt - timedelta(days=max(1, retention_days))
+    removed_dirs = 0
+    for child in list(trash_root.iterdir()):
+        if not child.is_dir():
+            continue
+        m = _TRASH_DATE_DIR_RE.match(child.name)
+        if not m:
+            continue
+        try:
+            d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if d < cutoff:
+            try:
+                shutil.rmtree(child, ignore_errors=False)
+                removed_dirs += 1
+            except Exception:
+                continue
+    return removed_dirs
 
 
 def _cleanup_old_staging_dirs(
@@ -1431,6 +1505,17 @@ async def sync_daily_to_plex(
                     _sync_state.stage = "promoting"
                     _sync_state.message = "正在检查 Plexamp 点赞/高评分曲目并保留至主曲库..."
                     promoted, promote_ok, promote_err = await _promote_rated_staging_tracks(client, cfg, staging_root)
+                    if promoted > 0:
+                        try:
+                            async with AsyncSessionLocal() as session:
+                                main_sid = (await get_setting_value(session, "plex.style_section_id", "")).strip()
+                            if main_sid and main_sid != str(cfg.section_id):
+                                await client.get(
+                                    f"{cfg.url}/library/sections/{main_sid}/refresh",
+                                    headers=_plex_headers(cfg.token),
+                                )
+                        except Exception:
+                            pass
 
                 # 3. Ensure today's daily recommendations exist
                 _sync_state.stage = "loading_recommendations"
@@ -1532,6 +1617,9 @@ async def sync_daily_to_plex(
                                 "origin": origin_kind,
                                 "library_track_id": loc_match.id if loc_match else prev_entry.get("library_track_id"),
                                 "norm_key": rec_item.norm_key or "",
+                                "title": rec_item.title or prev_entry.get("title") or "",
+                                "artist": rec_item.artist or prev_entry.get("artist") or "",
+                                "album": rec_item.album or prev_entry.get("album") or "",
                                 "promoted": bool(prev_entry.get("promoted", False)),
                             }
                         if st == "downloaded":
@@ -1700,6 +1788,9 @@ async def sync_daily_to_plex(
                             staging_root, keep_date=batch_date, exclude_paths=matched_plex_paths
                         )
                         trash_root = staging_root / STAGING_TRASH_DIR
+                        trash_expired = _cleanup_expired_trash_dirs(
+                            trash_root, retention_days=DEFAULT_TRASH_RETENTION_DAYS, ref_date_str=batch_date
+                        )
                         if cleaned > 0 or trash_root.exists():
                             _ensure_trash_plexignore(trash_root)
                             _sync_state.message = "正在等待 Plex 扫描完成并清空回收站残留..."
@@ -1733,6 +1824,8 @@ async def sync_daily_to_plex(
                     details_parts.append(f"留存主库 {promoted}")
                 if cleaned:
                     details_parts.append(f"移入回收区 {cleaned}")
+                if cfg.auto_cleanup and locals().get("trash_expired", 0):
+                    details_parts.append(f"过期清理回收区目录 {trash_expired}")
                 if plex_trash_emptied:
                     details_parts.append("已清空 Plex 回收站")
                 elif plex_trash_error:
