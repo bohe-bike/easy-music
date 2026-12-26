@@ -13,6 +13,7 @@ import httpx
 from app.models.schemas import AlbumItem, ArtistItem, StreamResult, TrackItem
 from app.providers.base import CapabilityCheck, MusicProvider, PlaylistParseResult
 from app.services.matcher import extract_version_tag
+from app.services.kuwo_media import is_notice
 
 KW_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -530,10 +531,23 @@ class KuwoProvider(MusicProvider):
             t0 = time.perf_counter()
             try:
                 stream = await self.get_stream_url(sample_id, "flac")
+                if stream and stream.url:
+                    async with self._client(10.0) as client:
+                        async with client.stream("GET", stream.url, headers={**stream.headers, "Range": "bytes=0-2047"}) as resp:
+                            resp.raise_for_status()
+                            if await is_notice(client, resp, songs[0].duration_ms):
+                                raise ValueError("酷我返回异常短音频或非音频内容，可能为提示音")
+                            head = await anext(resp.aiter_bytes(2048), b"")
+                            if len(head) < 16 or not (
+                                head.startswith((b"fLaC", b"ID3", b"RIFF", b"OggS"))
+                                or head[4:8] == b"ftyp"
+                                or (head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+                            ):
+                                raise ValueError("酷我直链未返回可识别的音频头")
                 ms = int((time.perf_counter() - t0) * 1000)
                 if stream and stream.url:
-                    results.append(CapabilityCheck("stream", True, "ok", ms, f"试听直链正常 ({stream.audio_format})"))
-                    results.append(CapabilityCheck("download", True, "ok", ms, f"支持 {stream.audio_format.upper()} 直链下载"))
+                    results.append(CapabilityCheck("stream", True, "ok", ms, f"音频片段可读 ({stream.audio_format})"))
+                    results.append(CapabilityCheck("download", True, "ok", ms, "音频片段可读，完整性在下载后校验"))
                 else:
                     results.append(CapabilityCheck("stream", False, "failed", ms, "未获取到直链"))
                     results.append(CapabilityCheck("download", False, "failed", ms, "未获取到下载直链"))

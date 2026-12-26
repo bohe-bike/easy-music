@@ -8,6 +8,7 @@ import httpx
 from app.core.network import create_http_client
 from app.models.schemas import StreamResult, TrackItem
 from app.providers.registry import registry
+from app.services.kuwo_media import is_notice
 from app.services.matcher import (
     MatchCandidate,
     evaluate_candidates,
@@ -111,6 +112,7 @@ async def resolve_cross_source_stream(
     quality: str = "320k",
     skip_primary: bool = False,
     use_cache: bool = True,
+    excluded_sources: frozenset[str] = frozenset(),
 ) -> tuple[Optional[StreamResult], Optional[TrackItem]]:
     """
     Resolve a full (non-trial) audio stream.
@@ -131,13 +133,15 @@ async def resolve_cross_source_stream(
         version_tag=version_tag,
         skip_primary=skip_primary,
     )
+    if excluded_sources:
+        use_cache = False
     if use_cache:
         cached = _cache_get(cache_key, source)
         if cached is not None:
             return cached
 
     primary_stream: Optional[StreamResult] = None
-    if not skip_primary:
+    if not skip_primary and source not in excluded_sources:
         p = registry.get(source)
         if p and registry.is_enabled(source):
             try:
@@ -164,7 +168,7 @@ async def resolve_cross_source_stream(
         queries.append(full_q)
 
     for pname in registry.priority_order:
-        if pname == source or not registry.is_enabled(pname):
+        if pname == source or pname in excluded_sources or not registry.is_enabled(pname):
             continue
         if pname == "qqvip" and not registry.qqvip.has_valid_cookie():
             continue
@@ -241,7 +245,7 @@ async def open_cross_source_upstream(
         skip_primary=False,
     )
 
-    async def _try_open(use_cache_flag: bool):
+    async def _try_open(use_cache_flag: bool, reject_kw: bool = False):
         st, alt = await resolve_cross_source_stream(
             source=source,
             song_id=song_id,
@@ -252,8 +256,9 @@ async def open_cross_source_upstream(
             version_tag=version_tag,
             quality=quality,
             use_cache=use_cache_flag,
+            excluded_sources=frozenset({"kw"}) if reject_kw else frozenset(),
         )
-        if not st or not st.url:
+        if not st or not st.url or (reject_kw and st.is_trial):
             return None, None, None, None
         rh = dict(st.headers or {})
         if range_header:
@@ -272,16 +277,37 @@ async def open_cross_source_upstream(
             await cli.aclose()
             return st, alt, None, None
 
-    stream_res, alt_track, client, upstream = await _try_open(use_cache_flag=True)
-    if upstream is None or upstream.status_code >= 400:
-        if upstream is not None:
-            await upstream.aclose()
-        if client is not None:
-            await client.aclose()
-        # Evict stale cached entry and re-resolve fresh URL once (E)
-        _stream_cache.pop(cache_key, None)
-        stream_res, alt_track, client, upstream = await _try_open(use_cache_flag=False)
-        if stream_res and stream_res.url and upstream is not None and upstream.status_code < 400:
-            _cache_set(cache_key, stream_res, alt_track)
-
-    return stream_res, client, upstream
+    reject_kw = False
+    refreshed = False
+    while True:
+        stream_res, alt_track, client, upstream = await _try_open(not refreshed and not reject_kw, reject_kw)
+        # Transfer ownership to the caller only for a response it will actually stream.
+        hand_off = False
+        try:
+            if upstream is None or upstream.status_code >= 400:
+                _stream_cache.pop(cache_key, None)
+                if not refreshed and not reject_kw:
+                    refreshed = True
+                    continue
+            else:
+                if (stream_res.resolved_source or source) == "kw" and await is_notice(client, upstream, duration_ms):
+                    _stream_cache.pop(cache_key, None)
+                    if reject_kw:
+                        return None, None, None
+                    reject_kw = True
+                    continue
+                if refreshed or reject_kw:
+                    _cache_set(cache_key, stream_res, alt_track)
+            hand_off = True
+            return stream_res, client, upstream
+        except httpx.HTTPError:
+            _stream_cache.pop(cache_key, None)
+            if refreshed or reject_kw:
+                return None, None, None
+            refreshed = True
+        finally:
+            if not hand_off:
+                if upstream is not None:
+                    await upstream.aclose()
+                if client is not None:
+                    await client.aclose()
