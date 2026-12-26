@@ -422,6 +422,17 @@ async def _materialize_rec_track(
     safe_artist = sanitize_filename(rec.artist.split("&")[0].split("/")[0].strip() if rec.artist else "群星", "群星")
     safe_title = sanitize_filename(rec.title, f"Track_{pos_1based}")
     stem_prefix = f"{pos_1based:02d} - {safe_artist} - {safe_title}"
+    # A private file can share today's generated name. Keep it outside our manifest.
+    if reuse_dir and reuse_dir.exists():
+        published = (_load_batch_manifest(reuse_dir) or {}).get("entries", {})
+        base = stem_prefix
+        index = 1
+        while any(
+            (reuse_dir / f"{stem_prefix}{ext}").exists() and f"{stem_prefix}{ext}" not in published
+            for ext in _AUDIO_EXTS
+        ):
+            index += 1
+            stem_prefix = f"{base} ({index})"
 
     # Check if already materialized in work_dir or already-published reuse_dir with strict verification (P1-07)
     search_dirs = [work_dir]
@@ -441,7 +452,7 @@ async def _materialize_rec_track(
     # If already in local library, hard-link (or copy) into work_dir so standalone Plex libraries see all tracks
     if local_match:
         src_fp = Path(settings.music_dir) / local_match.rel_path
-        if src_fp.exists():
+        if src_fp.is_file() and (await asyncio.to_thread(verify_audio_file, src_fp, rec.duration_ms or 0))[0]:
             dst_fp = work_dir / f"{stem_prefix}{src_fp.suffix.lower()}"
             try:
                 os.link(src_fp, dst_fp)
@@ -955,7 +966,8 @@ def _publish_work_dir_to_batch_dir(
         except OSError:
             batch_dir.mkdir(parents=True, exist_ok=True)
 
-    # Merge into existing batch_dir without overwriting already-published files
+    # Only the previously published manifest proves ownership, not the incoming one.
+    published = (_load_batch_manifest(batch_dir) or {}).get("entries", {})
     updated_ordered: list[Optional[Path]] = []
     for fp in ordered_files:
         if fp is None:
@@ -965,7 +977,25 @@ def _publish_work_dir_to_batch_dir(
             updated_ordered.append(fp)
             continue
         dst_fp = batch_dir / fp.name
-        if not dst_fp.exists() and fp.exists():
+        if dst_fp.exists():
+            prior = published.get(fp.name)
+            if not isinstance(prior, dict) or fp.name not in prior.get("files", []) or dst_fp.is_symlink():
+                raise RuntimeError(f"发布时发现未受管同名文件，已保留原件：{fp.name}")
+            expected = int(manifest_entries[fp.name].get("verified_duration_ms") or 0)
+            if not verify_audio_file(fp, expected)[0]:
+                raise RuntimeError(f"修复音频未通过发布校验：{fp.name}")
+            trash_root = batch_dir.parent / STAGING_TRASH_DIR
+            _ensure_plexignore(trash_root)
+            backup_dir = trash_root / batch_date
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup = _non_colliding_path(backup_dir / dst_fp.name)
+            shutil.copy2(dst_fp, backup)
+            _record_trashed_file(backup_dir, backup.name, batch_date)
+            fp.replace(dst_fp)
+            if not verify_audio_file(dst_fp, expected)[0]:
+                backup.replace(dst_fp)
+                raise RuntimeError(f"发布后校验失败，已恢复原件：{fp.name}")
+        else:
             shutil.move(str(fp), str(dst_fp))
         src_lrc = fp.with_suffix(".lrc")
         dst_lrc = dst_fp.with_suffix(".lrc")
@@ -1837,7 +1867,8 @@ async def sync_daily_to_plex(
                 # All required tracks are ready (or allow_partial=True): atomically expose batch_dir to Plex!
                 _sync_state.stage = "publishing"
                 _sync_state.message = f"音频校验通过，正在将今日批次 ({len(ready_files)} 首) 移出暂存隔离区..."
-                ordered_files = _publish_work_dir_to_batch_dir(
+                ordered_files = await asyncio.to_thread(
+                    _publish_work_dir_to_batch_dir,
                     work_dir=work_dir,
                     batch_dir=batch_dir,
                     batch_date=batch_date,
