@@ -628,7 +628,7 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs pt-1">
         <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
           <input v-model="plexForm.auto_sync_daily" type="checkbox" class="w-4 h-4 shrink-0" />
           <span>每天 06:05 自动同步到 Plex</span>
@@ -640,6 +640,10 @@
         <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
           <input v-model="plexForm.auto_cleanup" type="checkbox" class="w-4 h-4 shrink-0" />
           <span>次日自动清理未收藏临时文件</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
+          <input v-model="plexForm.auto_empty_trash" type="checkbox" class="w-4 h-4 shrink-0" />
+          <span>清空 Plex 回收站（仅限专用库）</span>
         </label>
       </div>
 
@@ -682,7 +686,13 @@
           </span>
         </div>
         <div
-          v-if="!plexStatus.running && (plexStatus.last_result?.partial_prepare_blocked || plexStatus.last_result?.partial_scan_blocked)"
+          v-if="
+            !plexStatus.running &&
+            plexStatus.stage === 'error' &&
+            plexStatus.last_result?.run_id &&
+            (plexStatus.last_result?.prepared || 0) > 0 &&
+            (plexStatus.last_result?.partial_prepare_blocked || plexStatus.last_result?.partial_scan_blocked)
+          "
           class="p-2.5 rounded-lg flex flex-wrap items-center justify-between gap-2"
           style="background: var(--amber-soft); color: var(--amber)"
         >
@@ -786,6 +796,10 @@
                 {{ item.old_count }} → {{ item.new_count }}
                 <span v-if="item.added_count" style="color: var(--accent)"> +{{ item.added_count }}</span>
                 <span v-if="item.removed_count" style="color: var(--amber)"> -{{ item.removed_count }}</span>
+                <span v-if="item.order_changed" style="color: var(--amber)"> · 仅顺序变化</span>
+              </div>
+              <div v-if="item.has_conflict" class="text-[10px]" style="color: var(--danger)">
+                同名未归属冲突（ID: {{ (item.unmanaged_conflict_ids || []).join(", ") }}）· 保留不删
               </div>
             </div>
           </div>
@@ -915,6 +929,7 @@ const plexForm = reactive({
   quality: "320k",
   promote_rated: true,
   auto_cleanup: true,
+  auto_empty_trash: false,
   auto_sync_daily: true,
 });
 const plexSections = ref<Array<{ id: string; title: string; locations: string[] }>>([]);
@@ -1149,6 +1164,7 @@ function applyPlexPayload(data: any) {
     plexForm.quality = c.quality || "320k";
     plexForm.promote_rated = c.promote_rated !== false;
     plexForm.auto_cleanup = c.auto_cleanup !== false;
+    plexForm.auto_empty_trash = Boolean(c.auto_empty_trash);
     plexForm.auto_sync_daily = c.auto_sync_daily !== false;
   }
   if (data?.status) {
@@ -1224,6 +1240,7 @@ async function savePlexConfig(): Promise<boolean> {
     quality: plexForm.quality,
     promote_rated: plexForm.promote_rated,
     auto_cleanup: plexForm.auto_cleanup,
+    auto_empty_trash: plexForm.auto_empty_trash,
     auto_sync_daily: plexForm.auto_sync_daily,
   };
   if (plexForm.token.trim()) {

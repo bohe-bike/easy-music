@@ -34,6 +34,7 @@ DEFAULT_PLAYLIST_NAME = "今日每日推荐"
 DEFAULT_TRASH_RETENTION_DAYS = 7
 STAGING_MARKER_FILE = ".easy_music_plex_staging.json"
 BATCH_MANIFEST_FILE = ".easy_music_batch.json"
+TRASH_MANIFEST_FILE = ".easy_music_trash.json"
 STAGING_PREP_DIR = ".staging"
 STAGING_TRASH_DIR = ".trash"
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]+$")
@@ -115,6 +116,7 @@ class PlexSyncConfig:
     quality: str = "320k"  # 320k | auto | flac
     promote_rated: bool = True
     auto_cleanup: bool = True
+    auto_empty_trash: bool = False
     auto_sync_daily: bool = True
 
 
@@ -122,6 +124,7 @@ class PlexSyncConfig:
 class PlexSyncState:
     running: bool = False
     stage: str = "idle"
+    run_id: str = ""
     progress: int = 0
     total: int = 0
     message: str = ""
@@ -146,6 +149,8 @@ async def load_plex_config() -> PlexSyncConfig:
         quality = (await get_setting_value(session, "plex.quality", "320k")).strip() or "320k"
         promote_rated = (await get_setting_value(session, "plex.promote_rated", "true")).lower() != "false"
         auto_cleanup = (await get_setting_value(session, "plex.auto_cleanup", "true")).lower() != "false"
+        # Shared libraries must NOT auto-empty Plex trash by default (P1-04)
+        auto_empty_trash = (await get_setting_value(session, "plex.auto_empty_trash", "false")).lower() == "true"
         auto_sync_daily = (await get_setting_value(session, "plex.auto_sync_daily", "true")).lower() != "false"
 
         if not _sync_state.last_sync_at:
@@ -171,6 +176,7 @@ async def load_plex_config() -> PlexSyncConfig:
         quality=quality,
         promote_rated=promote_rated,
         auto_cleanup=auto_cleanup,
+        auto_empty_trash=auto_empty_trash,
         auto_sync_daily=auto_sync_daily,
     )
 
@@ -208,6 +214,8 @@ async def save_plex_config(updates: dict[str, Any]) -> PlexSyncConfig:
             await set_setting_value(session, "plex.promote_rated", "true" if updates["promote_rated"] else "false")
         if "auto_cleanup" in updates and updates["auto_cleanup"] is not None:
             await set_setting_value(session, "plex.auto_cleanup", "true" if updates["auto_cleanup"] else "false")
+        if "auto_empty_trash" in updates and updates["auto_empty_trash"] is not None:
+            await set_setting_value(session, "plex.auto_empty_trash", "true" if updates["auto_empty_trash"] else "false")
         if "auto_sync_daily" in updates and updates["auto_sync_daily"] is not None:
             await set_setting_value(session, "plex.auto_sync_daily", "true" if updates["auto_sync_daily"] else "false")
     return await load_plex_config()
@@ -350,6 +358,52 @@ async def _fetch_cover_bytes(cover_url: str) -> Optional[bytes]:
     return None
 
 
+async def _validate_reusable_file(
+    existing: Path,
+    rec: DailyRecommendation,
+    prev_entry: Optional[dict[str, Any]],
+    local_match: Optional[LibraryTrack],
+) -> bool:
+    """Strictly validate cached/staged audio before reusing it (P1-07)."""
+    try:
+        st = existing.stat()
+    except OSError:
+        return False
+    if st.st_size <= 0:
+        return False
+
+    # Check recorded identity/source consistency when manifest metadata exists
+    if isinstance(prev_entry, dict) and prev_entry:
+        prev_nk = str(prev_entry.get("norm_key") or "").strip()
+        cur_nk = str(rec.norm_key or "").strip()
+        if prev_nk and cur_nk and prev_nk != cur_nk:
+            return False
+        prev_src = str(prev_entry.get("source") or "").strip()
+        prev_sid = str(prev_entry.get("song_id") or "").strip()
+        if prev_src and rec.source and prev_src != rec.source:
+            return False
+        if prev_sid and rec.song_id and prev_sid != rec.song_id:
+            return False
+        if prev_entry.get("origin") == "linked_local" and local_match is None:
+            return False
+        prev_size = prev_entry.get("file_size")
+        prev_mtime = prev_entry.get("mtime")
+        prev_ver = prev_entry.get("verified_duration_ms")
+        # Fast-path reuse ONLY if file size, mtime, and prior verification all match exactly
+        if (
+            prev_size is not None
+            and prev_mtime is not None
+            and int(prev_size) == st.st_size
+            and abs(float(prev_mtime) - st.st_mtime) < 0.001
+            and prev_ver is not None
+        ):
+            return True
+
+    # Otherwise (missing metadata or file modified on disk): re-verify audio format & duration!
+    ok_ver, _ = await asyncio.to_thread(verify_audio_file, existing, rec.duration_ms or 0)
+    return ok_ver
+
+
 async def _materialize_rec_track(
     rec: DailyRecommendation,
     pos_1based: int,
@@ -357,6 +411,7 @@ async def _materialize_rec_track(
     quality: str,
     local_match: Optional[LibraryTrack],
     reuse_dir: Optional[Path] = None,
+    manifest_entries: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[Path], str]:
     """
     Ensure a daily recommendation track exists inside `work_dir` (or already in `reuse_dir`).
@@ -368,15 +423,20 @@ async def _materialize_rec_track(
     safe_title = sanitize_filename(rec.title, f"Track_{pos_1based}")
     stem_prefix = f"{pos_1based:02d} - {safe_artist} - {safe_title}"
 
-    # Check if already materialized in work_dir or already-published reuse_dir
+    # Check if already materialized in work_dir or already-published reuse_dir with strict verification (P1-07)
     search_dirs = [work_dir]
     if reuse_dir is not None and reuse_dir != work_dir and reuse_dir.exists():
         search_dirs.append(reuse_dir)
     for d in search_dirs:
         for ext in _AUDIO_EXTS:
             existing = d / f"{stem_prefix}{ext}"
-            if existing.exists() and existing.stat().st_size > 16384:
-                return existing, "reused"
+            if existing.exists() and existing.is_file():
+                prev_entry = (manifest_entries or {}).get(existing.name) if isinstance(manifest_entries, dict) else None
+                if await _validate_reusable_file(existing, rec, prev_entry, local_match):
+                    return existing, "reused"
+                # Corrupted/mismatched file inside private work_dir can be removed safely before re-fetching
+                if d == work_dir:
+                    existing.unlink(missing_ok=True)
 
     # If already in local library, hard-link (or copy) into work_dir so standalone Plex libraries see all tracks
     if local_match:
@@ -649,15 +709,49 @@ async def _promote_rated_staging_tracks(
     return promoted, ok, any_error
 
 
+def _load_trash_manifest(batch_trash: Path) -> Optional[dict[str, Any]]:
+    mf = batch_trash / TRASH_MANIFEST_FILE
+    if not mf.exists():
+        return None
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("managed_by") == "easy_music" and isinstance(data.get("entries"), dict):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def _save_trash_manifest(batch_trash: Path, entries: dict[str, Any]) -> None:
+    mf = batch_trash / TRASH_MANIFEST_FILE
+    payload = {
+        "managed_by": "easy_music",
+        "updated_at": datetime.utcnow().isoformat(),
+        "entries": entries,
+    }
+    mf.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _record_trashed_file(batch_trash: Path, filename: str, origin_batch: str, moved_at: Optional[datetime] = None) -> None:
+    data = _load_trash_manifest(batch_trash) or {"managed_by": "easy_music", "entries": {}}
+    entries = dict(data.get("entries") or {})
+    entries[filename] = {
+        "moved_at": (moved_at or datetime.utcnow()).isoformat(),
+        "origin_batch": origin_batch,
+    }
+    _save_trash_manifest(batch_trash, entries)
+
+
 def _cleanup_old_staging_dirs_with_paths(
     staging_root: Path,
     keep_date: str,
     exclude_paths: Optional[set[str]] = None,
 ) -> tuple[int, set[str]]:
     """
-    Safely move ONLY manifest-tracked files from previous Easy Music batches into recoverable `.trash/` (P0-01, B).
+    Safely move ONLY manifest-tracked files from previous Easy Music batches into recoverable `.trash/` (P0-01, P0-02).
+    Records per-file `moved_at` timestamps inside `.trash/<batch>/.easy_music_trash.json` so retention is
+    calculated from actual recycle time, never original batch date!
     Returns `(removed_audio_count, removed_managed_suffixes)`.
-    NEVER deletes unmanaged directories, root files, unknown files, or paths still referenced by the active playlist!
     """
     removed = 0
     removed_suffixes: set[str] = set()
@@ -667,6 +761,7 @@ def _cleanup_old_staging_dirs_with_paths(
     trash_root = staging_root / STAGING_TRASH_DIR
     if trash_root.exists():
         _ensure_trash_plexignore(trash_root)
+    now_utc = datetime.utcnow()
     for child in list(staging_root.iterdir()):
         if child.name in (keep_date, STAGING_TRASH_DIR, STAGING_PREP_DIR, STAGING_MARKER_FILE):
             continue
@@ -695,6 +790,7 @@ def _cleanup_old_staging_dirs_with_paths(
                         batch_trash.mkdir(parents=True, exist_ok=True)
                         dst = _non_colliding_path(batch_trash / src.name)
                         shutil.move(str(src), str(dst))
+                        _record_trashed_file(batch_trash, dst.name, child.name, moved_at=now_utc)
                         if src.suffix.lower() in _AUDIO_EXTS:
                             removed += 1
                             removed_suffixes.add(rel_suffix)
@@ -732,6 +828,7 @@ def _cleanup_old_staging_dirs_with_paths(
                             batch_trash.mkdir(parents=True, exist_ok=True)
                             dst = _non_colliding_path(batch_trash / src.name)
                             shutil.move(str(src), str(dst))
+                            _record_trashed_file(batch_trash, dst.name, f"staging-{child.name}", moved_at=now_utc)
                             if src.suffix.lower() in _AUDIO_EXTS:
                                 removed += 1
                 (child / BATCH_MANIFEST_FILE).unlink(missing_ok=True)
@@ -747,33 +844,62 @@ def _cleanup_expired_trash_dirs(
     trash_root: Path,
     retention_days: int = DEFAULT_TRASH_RETENTION_DAYS,
     ref_date_str: str = "",
+    now_utc: Optional[datetime] = None,
 ) -> int:
-    """Remove only date-named recoverable directories inside `.trash/` older than `retention_days`."""
+    """
+    Remove ONLY manifest-tracked files inside `.trash/` whose actual `moved_at` recycle timestamp is
+    older than `retention_days` (P0-02).
+    - Files missing a reliable `moved_at` or not present in `.easy_music_trash.json` (e.g. manual files) are ALWAYS kept!
+    - Directories are only removed after becoming completely empty.
+    Returns count of deleted expired files.
+    """
     if not trash_root.exists() or not trash_root.is_dir():
         return 0
-    try:
-        ref_dt = datetime.strptime(ref_date_str, "%Y-%m-%d").date() if ref_date_str else datetime.now().date()
-    except ValueError:
-        ref_dt = datetime.now().date()
-    cutoff = ref_dt - timedelta(days=max(1, retention_days))
-    removed_dirs = 0
+    ref_now = now_utc or datetime.utcnow()
+    cutoff_dt = ref_now - timedelta(days=max(1, retention_days))
+    removed_files = 0
     for child in list(trash_root.iterdir()):
         if not child.is_dir():
             continue
-        m = _TRASH_DATE_DIR_RE.match(child.name)
-        if not m:
+        manifest = _load_trash_manifest(child)
+        if manifest is None:
+            # No per-file recycle timestamp evidence -> keep everything untouched!
             continue
-        try:
-            d = datetime.strptime(m.group(1), "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        if d < cutoff:
+        entries = dict(manifest.get("entries") or {})
+        changed = False
+        for fname, info in list(entries.items()):
+            if not isinstance(info, dict):
+                continue
+            moved_raw = str(info.get("moved_at") or "").strip()
+            if not moved_raw:
+                continue
             try:
-                shutil.rmtree(child, ignore_errors=False)
-                removed_dirs += 1
+                moved_dt = datetime.fromisoformat(moved_raw.replace("Z", "+00:00"))
+                if moved_dt.tzinfo is not None:
+                    moved_dt = moved_dt.replace(tzinfo=None)
             except Exception:
                 continue
-    return removed_dirs
+            if moved_dt <= cutoff_dt:
+                fp = child / fname
+                try:
+                    if fp.exists() and fp.is_file():
+                        fp.unlink()
+                        removed_files += 1
+                    entries.pop(fname, None)
+                    changed = True
+                except Exception:
+                    continue
+        if changed:
+            if entries:
+                _save_trash_manifest(child, entries)
+            else:
+                (child / TRASH_MANIFEST_FILE).unlink(missing_ok=True)
+                try:
+                    if not any(child.iterdir()):
+                        child.rmdir()
+                except Exception:
+                    pass
+    return removed_files
 
 
 def _cleanup_old_staging_dirs(
@@ -953,33 +1079,37 @@ async def _refresh_and_empty_plex_trash(
     timeout_seconds: float = 45.0,
 ) -> tuple[bool, str]:
     """
-    Safely rescan Plex after moving old staging batches to `.trash/` and empty section trash:
-    1. Wait until any active scan on the target section finishes (prevents Plex from silently dropping `/refresh`).
-    2. Trigger `/refresh` (retrying if Plex ignores it) and poll until all removed tracks are either gone
-       or flagged with `deletedAt`.
-    3. Call `PUT /library/sections/{id}/emptyTrash` and verify the removed/deleted managed tracks are actually gone.
+    Safely rescan Plex after moving old staging batches to `.trash/` and empty section trash (P1-04):
+    - NEVER calls `PUT /emptyTrash` while scanning is active or unknown (`None`), when track listing
+      cannot be read, when there are NO managed removed/deleted targets, or when unrelated unmanaged
+      tracks in the same section carry `deletedAt`.
+    - Always verifies post-emptyTrash readability and removal before reporting `(True, "")`.
     """
     target_suffixes = {s.replace("\\", "/").lower() for s in (removed_suffixes or set()) if s}
     poll_step = 1.0 if timeout_seconds >= 6 else 0.1
     loop = asyncio.get_event_loop()
     deadline = loop.time() + max(1.0, timeout_seconds)
 
-    # Step 1: Wait for any in-flight scan/analysis activity on this section to finish first
-    while loop.time() < deadline:
-        scanning = await _is_plex_section_scanning(client, cfg)
-        if not scanning:
+    # Step 1: Wait until target section is CONFIRMED idle (scanning is False, never unknown/busy!)
+    scanning_state: Optional[bool] = None
+    while True:
+        scanning_state = await _is_plex_section_scanning(client, cfg)
+        if scanning_state is False:
             break
+        if loop.time() >= deadline:
+            reason = "Plex 仍在扫描中" if scanning_state is True else "无法确认 Plex 扫描状态"
+            return False, f"{reason}，已跳过清空回收站"
         await asyncio.sleep(poll_step)
 
-    # Step 2: Check current tracks and trigger refresh (up to 3 attempts if Plex ignores while settling)
-    async def _inspect_tracks() -> tuple[bool, int, int]:
-        """Returns (ok, pending_unmarked_count, pending_deleted_count)."""
+    async def _inspect_tracks() -> tuple[bool, int, int, int]:
+        """Returns (ok, managed_unmarked_count, managed_deleted_count, unmanaged_deleted_count)."""
         try:
             tracks = await _fetch_section_tracks(client, cfg)
         except Exception:
-            return False, 0, 0
-        unmarked = 0
-        deleted = 0
+            return False, 0, 0, 0
+        managed_unmarked = 0
+        managed_deleted = 0
+        unmanaged_deleted = 0
         for m in tracks:
             if not isinstance(m, dict):
                 continue
@@ -987,16 +1117,27 @@ async def _refresh_and_empty_plex_trash(
             is_stale_deleted = _track_is_deleted_managed_old_batch(m, cfg.staging_subdir, keep_date)
             if is_removed_match:
                 if m.get("deletedAt"):
-                    deleted += 1
+                    managed_deleted += 1
                 else:
-                    unmarked += 1
+                    managed_unmarked += 1
             elif is_stale_deleted:
-                deleted += 1
-        return True, unmarked, deleted
+                managed_deleted += 1
+            elif m.get("deletedAt"):
+                unmanaged_deleted += 1
+        return True, managed_unmarked, managed_deleted, unmanaged_deleted
 
-    # Fast path: if no removed_suffixes and we already inspect, check whether any work is needed
-    ok_read, unmarked_cnt, deleted_cnt = await _inspect_tracks()
-    if ok_read and target_suffixes and unmarked_cnt > 0 or not ok_read or (not target_suffixes and deleted_cnt == 0):
+    ok_read, unmarked_cnt, deleted_cnt, unmanaged_del_cnt = await _inspect_tracks()
+    if not ok_read:
+        return False, "无法读取 Plex 曲目列表，已跳过清空回收站"
+
+    if unmanaged_del_cnt > 0:
+        return False, f"检测到 {unmanaged_del_cnt} 首非受管已删除曲目，已跳过整库清空回收站"
+
+    if not target_suffixes and deleted_cnt == 0:
+        return False, "无受管待清理目标，已跳过清空回收站"
+
+    # Step 2: If there are unmarked removed tracks, trigger /refresh and wait until Plex flags them deletedAt
+    if unmarked_cnt > 0:
         refresh_attempts = 0
         max_refresh_attempts = 3
         last_refresh_at = 0.0
@@ -1007,7 +1148,7 @@ async def _refresh_and_empty_plex_trash(
             scanning = await _is_plex_section_scanning(client, cfg)
             can_send_refresh = (
                 refresh_attempts < max_refresh_attempts
-                and not scanning
+                and scanning is False
                 and (refresh_attempts == 0 or (now - last_refresh_at) >= min_retry_gap)
             )
             if can_send_refresh:
@@ -1024,24 +1165,30 @@ async def _refresh_and_empty_plex_trash(
                 refresh_attempts += 1
                 last_refresh_at = loop.time()
 
-            sleep_for = poll_step if ok_read and target_suffixes else max(0.0, min(wait_seconds, deadline - loop.time()))
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
+            await asyncio.sleep(poll_step)
 
-            if not ok_read or not target_suffixes:
-                # Minimal server/mock without track listing or no specific removed files: single refresh + wait
-                break
-
-            ok_read, unmarked_cnt, deleted_cnt = await _inspect_tracks()
+            ok_read, unmarked_cnt, deleted_cnt, unmanaged_del_cnt = await _inspect_tracks()
+            if not ok_read:
+                return False, "等待扫描期间无法读取 Plex 曲目列表，已跳过清空回收站"
+            if unmanaged_del_cnt > 0:
+                return False, f"检测到 {unmanaged_del_cnt} 首非受管已删除曲目，已跳过整库清空回收站"
             scanning_after = await _is_plex_section_scanning(client, cfg)
-            if ok_read and unmarked_cnt == 0 and not scanning_after:
+            if unmarked_cnt == 0 and scanning_after is False:
                 break
             if loop.time() >= deadline:
                 break
-            if not ok_read:
-                break
 
-    # Step 3: Empty section trash (retry once if removed tracks remain after first call)
+        final_scanning = await _is_plex_section_scanning(client, cfg)
+        if final_scanning is not False:
+            return False, "Plex 扫描未结束或状态未知，已跳过清空回收站"
+        if unmarked_cnt > 0:
+            return False, f"Plex 扫描未及时标记旧批次失效（待标记 {unmarked_cnt} 首，待清空 {deleted_cnt} 首），已跳过清空回收站"
+
+    if deleted_cnt == 0:
+        # All removed tracks already vanished cleanly from Plex without needing emptyTrash
+        return True, ""
+
+    # Step 3: Empty section trash and strictly verify removal via fresh readback
     for trash_try in range(2):
         try:
             trash_resp = await client.put(
@@ -1054,9 +1201,9 @@ async def _refresh_and_empty_plex_trash(
         except Exception as exc:
             return False, f"清空回收站异常：{exc}"
 
-        ok_verify, left_unmarked, left_deleted = await _inspect_tracks()
+        ok_verify, left_unmarked, left_deleted, _ = await _inspect_tracks()
         if not ok_verify:
-            return True, ""
+            return False, "清空回收站后无法回读复核曲目列表"
         if left_unmarked == 0 and left_deleted == 0:
             return True, ""
         if trash_try == 0 and left_deleted > 0:
@@ -1166,12 +1313,10 @@ async def _delete_and_confirm_plex_playlist(
         return False, f"删除请求异常：{exc}"
 
     status_code = getattr(resp, "status_code", 200)
-    if status_code == 404:
-        return True, ""
-    if status_code >= 400:
+    if status_code != 404 and status_code >= 400:
         return False, f"DELETE 返回 HTTP {status_code}"
 
-    # Confirm the playlist is actually gone from Plex
+    # Confirm the playlist is actually gone from Plex even when DELETE returned 404 (P1-06)
     for check_idx in range(2):
         if check_idx > 0:
             await asyncio.sleep(0.15)
@@ -1182,7 +1327,7 @@ async def _delete_and_confirm_plex_playlist(
             if pl_id not in remaining_ids:
                 return True, ""
         except Exception as exc:
-            return False, f"删除后复核歌单列表异常：{exc}"
+            return False, f"删除（HTTP {status_code}）后复核歌单列表异常：{exc}"
 
     return False, f"DELETE 返回 HTTP {status_code} 但歌单 #{pl_id} 仍存在于 Plex"
 
@@ -1229,7 +1374,8 @@ async def _update_plex_playlist(
     async with AsyncSessionLocal() as session:
         managed_pl_id = (await get_setting_value(session, "plex.managed_playlist_id", "")).strip()
         managed_srv_id = (await get_setting_value(session, "plex.managed_server_id", "")).strip()
-        verified_proof = (await get_setting_value(session, "plex.managed_playlist_verified_v2", "")).strip()
+        # Require independent v3 nonce-verified ownership proof; legacy v2 records are NOT trusted for deletion (P0-03)
+        verified_proof_v3 = (await get_setting_value(session, "plex.managed_playlist_verified_v3", "")).strip()
         managed_batch_date = (await get_setting_value(session, "plex.managed_playlist_batch_date", "")).strip()
         managed_keys_raw = await get_setting_value(session, "plex.managed_playlist_keys_json", "[]")
         pending_deletes = await _load_pending_delete_playlists(session)
@@ -1239,11 +1385,10 @@ async def _update_plex_playlist(
     except Exception:
         managed_keys = []
 
-    # Only trust a stored managed_playlist_id for deletion if it has a v2 verified ownership proof!
     is_verified_managed = bool(
         managed_pl_id
         and managed_srv_id == machine_id
-        and verified_proof == f"{machine_id}:{managed_pl_id}"
+        and verified_proof_v3 == f"{machine_id}:{managed_pl_id}"
     )
     if not is_verified_managed:
         managed_pl_id = ""
@@ -1388,7 +1533,7 @@ async def _update_plex_playlist(
             await set_setting_value(session, "plex.managed_playlist_id", new_pl_id, commit=False)
             await set_setting_value(session, "plex.managed_server_id", machine_id, commit=False)
             await set_setting_value(
-                session, "plex.managed_playlist_verified_v2", f"{machine_id}:{new_pl_id}", commit=False
+                session, "plex.managed_playlist_verified_v3", f"{machine_id}:{new_pl_id}", commit=False
             )
             await set_setting_value(session, "plex.managed_playlist_batch_date", batch_date, commit=False)
             await set_setting_value(
@@ -1468,25 +1613,49 @@ async def sync_daily_to_plex(
             _sync_state.message = err
             return {"ok": False, "error": err}
 
+        run_id = uuid.uuid4().hex[:12]
+        batch_date = current_recommend_date()
         _sync_state.running = True
+        _sync_state.run_id = run_id
         _sync_state.stage = "connecting"
         _sync_state.progress = 0
         _sync_state.total = 0
         _sync_state.error = ""
         _sync_state.message = "正在连接 Plex 服务器..."
+        # Reset last_result immediately at start of every run so stale partial_prepare_blocked can never linger (P2-09)
+        _sync_state.last_result = {
+            "ok": False,
+            "run_id": run_id,
+            "batch_date": batch_date,
+            "total": 0,
+            "prepared": 0,
+            "failed": 0,
+            "plex_unscanned": 0,
+            "matched_in_plex": 0,
+            "verified_in_playlist": 0,
+            "partial_prepare_blocked": False,
+            "partial_scan_blocked": False,
+            "auto_cleanup": cfg.auto_cleanup,
+        }
 
         promoted = 0
         promote_ok = True
         promote_err = ""
         cleaned = 0
+        trash_expired = 0
         downloaded = 0
         linked_local = 0
         reused = 0
         failed = 0
+        total_recs = 0
+        prepared_count = 0
         matched_in_plex = 0
+        verified_in_playlist = 0
+        plex_unscanned = 0
+        partial_prepare_blocked = False
+        partial_scan_blocked = False
         playlist_updated = False
         effective_playlist_name = cfg.playlist_name
-        batch_date = current_recommend_date()
 
         try:
             # Validate & prepare managed staging root INSIDE try/finally so running always resets (P0-01, P2-09)
@@ -1560,6 +1729,7 @@ async def sync_daily_to_plex(
 
                 if not recs:
                     raise RuntimeError("今日暂无每日推荐曲目，请先确认主曲库不为空")
+                total_recs = len(recs)
 
                 # 4. Materialize files concurrently into isolated `.staging/<batch_date>/` (protected by `.plexignore`)
                 # so Plex NEVER prematurely scans an incomplete batch before completeness verification passes.
@@ -1600,6 +1770,7 @@ async def sync_daily_to_plex(
                             cfg.quality,
                             loc_match,
                             reuse_dir=batch_dir if batch_dir.exists() else None,
+                            manifest_entries=manifest_entries,
                         )
                         ordered_files[idx] = fp
                         if fp is not None:
@@ -1612,14 +1783,24 @@ async def sync_daily_to_plex(
                                 if (st == "linked_local" or loc_match is not None or prev_entry.get("origin") == "linked_local")
                                 else "downloaded"
                             )
+                            try:
+                                fstat = fp.stat()
+                                fsize, fmtime = fstat.st_size, fstat.st_mtime
+                            except OSError:
+                                fsize, fmtime = 0, 0.0
                             manifest_entries[fp.name] = {
                                 "files": tracked,
                                 "origin": origin_kind,
+                                "source": rec_item.source or prev_entry.get("source") or "",
+                                "song_id": rec_item.song_id or prev_entry.get("song_id") or "",
                                 "library_track_id": loc_match.id if loc_match else prev_entry.get("library_track_id"),
                                 "norm_key": rec_item.norm_key or "",
                                 "title": rec_item.title or prev_entry.get("title") or "",
                                 "artist": rec_item.artist or prev_entry.get("artist") or "",
                                 "album": rec_item.album or prev_entry.get("album") or "",
+                                "file_size": fsize,
+                                "mtime": fmtime,
+                                "verified_duration_ms": rec_item.duration_ms or 0,
                                 "promoted": bool(prev_entry.get("promoted", False)),
                             }
                         if st == "downloaded":
@@ -1637,21 +1818,12 @@ async def sync_daily_to_plex(
                 _save_batch_manifest(work_dir, batch_date, manifest_entries)
 
                 ready_files = [fp for fp in ordered_files if fp is not None]
+                prepared_count = len(ready_files)
                 if not ready_files:
                     raise RuntimeError("今日推荐曲目全部准备失败，已中止同步并保留往期文件与旧歌单")
 
                 if len(ready_files) < len(recs) and not allow_partial:
-                    _sync_state.last_result = {
-                        "ok": False,
-                        "partial_prepare_blocked": True,
-                        "batch_date": batch_date,
-                        "total": len(recs),
-                        "prepared": len(ready_files),
-                        "failed": failed,
-                        "matched_in_plex": 0,
-                        "verified_in_playlist": 0,
-                        "auto_cleanup": cfg.auto_cleanup,
-                    }
+                    partial_prepare_blocked = True
                     isolation_note = (
                         f"已隔离在 {STAGING_PREP_DIR}/{batch_date}（未暴露给 Plex）"
                         if not batch_dir.exists()
@@ -1736,19 +1908,7 @@ async def sync_daily_to_plex(
 
                 plex_unscanned = len(ready_files) - matched_in_plex
                 if plex_unscanned > 0 and not allow_partial:
-                    _sync_state.last_result = {
-                        "ok": False,
-                        "partial_prepare_blocked": False,
-                        "partial_scan_blocked": True,
-                        "batch_date": batch_date,
-                        "total": len(recs),
-                        "prepared": len(ready_files),
-                        "failed": failed,
-                        "plex_unscanned": plex_unscanned,
-                        "matched_in_plex": matched_in_plex,
-                        "verified_in_playlist": 0,
-                        "auto_cleanup": cfg.auto_cleanup,
-                    }
+                    partial_scan_blocked = True
                     raise RuntimeError(
                         f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {plex_unscanned} 首），已保留旧歌单并跳过清理（如需发布已扫入歌曲请显式启用 allow_partial）"
                     )
@@ -1793,19 +1953,21 @@ async def sync_daily_to_plex(
                         )
                         if cleaned > 0 or trash_root.exists():
                             _ensure_trash_plexignore(trash_root)
-                            _sync_state.message = "正在等待 Plex 扫描完成并清空回收站残留..."
-                            wait_sec = 3.0 if scan_wait_seconds >= 6 else 0.15
-                            timeout_sec = max(30.0, float(scan_wait_seconds)) if scan_wait_seconds >= 6 else 1.5
-                            plex_trash_emptied, plex_trash_error = await _refresh_and_empty_plex_trash(
-                                client,
-                                cfg,
-                                wait_seconds=wait_sec,
-                                removed_suffixes=removed_suffixes,
-                                keep_date=batch_date,
-                                timeout_seconds=timeout_sec,
-                            )
+                            if cfg.auto_empty_trash:
+                                _sync_state.message = "正在等待 Plex 扫描完成并清空回收站残留..."
+                                wait_sec = 3.0 if scan_wait_seconds >= 6 else 0.15
+                                timeout_sec = max(30.0, float(scan_wait_seconds)) if scan_wait_seconds >= 6 else 1.5
+                                plex_trash_emptied, plex_trash_error = await _refresh_and_empty_plex_trash(
+                                    client,
+                                    cfg,
+                                    wait_seconds=wait_sec,
+                                    removed_suffixes=removed_suffixes,
+                                    keep_date=batch_date,
+                                    timeout_seconds=timeout_sec,
+                                )
 
-                partial_success = (not old_playlist_deleted) or (not promote_ok)
+                trash_empty_failed = bool(cfg.auto_empty_trash and plex_trash_error)
+                partial_success = (not old_playlist_deleted) or (not promote_ok) or trash_empty_failed
                 sync_ok = not partial_success
 
                 counts_text = (
@@ -1824,12 +1986,12 @@ async def sync_daily_to_plex(
                     details_parts.append(f"留存主库 {promoted}")
                 if cleaned:
                     details_parts.append(f"移入回收区 {cleaned}")
-                if cfg.auto_cleanup and locals().get("trash_expired", 0):
-                    details_parts.append(f"过期清理回收区目录 {trash_expired}")
+                if cfg.auto_cleanup and trash_expired:
+                    details_parts.append(f"过期清理回收区文件 {trash_expired}")
                 if plex_trash_emptied:
                     details_parts.append("已清空 Plex 回收站")
                 elif plex_trash_error:
-                    details_parts.append(f"清空 Plex 回收站失败（{plex_trash_error}）")
+                    details_parts.append(f"清空 Plex 回收站跳过/失败（{plex_trash_error}）")
                 if cleanup_skipped_reason:
                     details_parts.append(cleanup_skipped_reason)
 
@@ -1837,12 +1999,17 @@ async def sync_daily_to_plex(
                 summary_msg = f"{status_prefix}：歌单「{effective_playlist_name}」{counts_text}（{' · '.join(details_parts)}）"
 
                 _sync_state.stage = "partial" if partial_success else "completed"
-                _sync_state.error = cleanup_skipped_reason if partial_success else ""
+                _sync_state.error = (
+                    cleanup_skipped_reason
+                    or (f"清空 Plex 回收站跳过/失败：{plex_trash_error}" if trash_empty_failed else "")
+                    or (promote_err if not promote_ok else "")
+                ) if partial_success else ""
                 _sync_state.message = summary_msg
                 _sync_state.last_sync_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 _sync_state.last_batch_date = batch_date
                 _sync_state.last_result = {
                     "ok": sync_ok,
+                    "run_id": run_id,
                     "partial_success": partial_success,
                     "partial_prepare_blocked": False,
                     "partial_scan_blocked": False,
@@ -1857,6 +2024,7 @@ async def sync_daily_to_plex(
                     "promoted": promoted,
                     "promote_ok": promote_ok,
                     "cleaned": cleaned,
+                    "trash_expired": trash_expired,
                     "plex_trash_emptied": plex_trash_emptied,
                     "plex_trash_error": plex_trash_error,
                     "cleanup_skipped_reason": cleanup_skipped_reason,
@@ -1877,7 +2045,27 @@ async def sync_daily_to_plex(
             _sync_state.error = str(exc)
             _sync_state.message = f"同步失败：{exc}"
             _sync_state.last_sync_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _sync_state.last_batch_date = batch_date
+            _sync_state.last_result = {
+                "ok": False,
+                "run_id": run_id,
+                "stage": _sync_state.stage,
+                "error": str(exc),
+                "batch_date": batch_date,
+                "total": total_recs,
+                "prepared": prepared_count,
+                "downloaded": downloaded,
+                "linked_local": linked_local,
+                "reused": reused,
+                "failed": failed,
+                "plex_unscanned": plex_unscanned,
+                "matched_in_plex": matched_in_plex,
+                "verified_in_playlist": verified_in_playlist,
+                "partial_prepare_blocked": partial_prepare_blocked,
+                "partial_scan_blocked": partial_scan_blocked,
+                "auto_cleanup": cfg.auto_cleanup,
+            }
             await _persist_last_sync_state()
-            return {"ok": False, "error": str(exc), "stage": _sync_state.stage}
+            return dict(_sync_state.last_result)
         finally:
             _sync_state.running = False

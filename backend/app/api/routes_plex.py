@@ -36,6 +36,7 @@ class PlexConfigUpdateRequest(BaseModel):
     quality: Optional[str] = None
     promote_rated: Optional[bool] = None
     auto_cleanup: Optional[bool] = None
+    auto_empty_trash: Optional[bool] = None
     auto_sync_daily: Optional[bool] = None
 
 
@@ -56,6 +57,7 @@ def _serialize_config(cfg) -> dict:
         "quality": cfg.quality,
         "promote_rated": cfg.promote_rated,
         "auto_cleanup": cfg.auto_cleanup,
+        "auto_empty_trash": cfg.auto_empty_trash,
         "auto_sync_daily": cfg.auto_sync_daily,
     }
 

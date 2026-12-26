@@ -2305,12 +2305,54 @@ async def _detect_main_music_section_id(client: httpx.AsyncClient, url: str, tok
     return candidates[0][1]
 
 
+STYLE_MANAGED_RECORDS_KEY = "plex.style_managed_records_v1"
+
+
+async def _load_style_managed_records() -> dict[str, dict[str, str]]:
+    """
+    Per-(machine_id, section_id, style_name) verified ownership records created by Easy Music (P0-01).
+    Only playlist IDs recorded here may ever be replaced/deleted automatically; unmanaged private
+    playlists with the same title are preserved untouched!
+    """
+    async with AsyncSessionLocal() as session:
+        raw = await get_setting_value(session, STYLE_MANAGED_RECORDS_KEY, "{}")
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for k, v in data.items():
+        if isinstance(v, dict) and str(v.get("playlist_id") or "").strip():
+            out[str(k)] = {
+                "playlist_id": str(v.get("playlist_id") or "").strip(),
+                "title": str(v.get("title") or "").strip(),
+                "section_id": str(v.get("section_id") or "").strip(),
+                "machine_id": str(v.get("machine_id") or "").strip(),
+                "style_name": str(v.get("style_name") or "").strip(),
+                "verified_at": str(v.get("verified_at") or "").strip(),
+                "last_count": str(v.get("last_count") or "0").strip(),
+                "pending_delete_ids": [str(x) for x in (v.get("pending_delete_ids") or []) if x],
+            }
+    return out
+
+
+async def _save_style_managed_records(records: dict[str, dict[str, Any]]) -> None:
+    async with AsyncSessionLocal() as session:
+        await set_setting_value(session, STYLE_MANAGED_RECORDS_KEY, json.dumps(records, ensure_ascii=False))
+
+
+def _style_record_key(machine_id: str, section_id: str, style_name: str) -> str:
+    return f"{machine_id}:{section_id}:{style_name}"
+
+
 async def compute_style_playlist_plan(
     client: httpx.AsyncClient,
     cfg,
     section_id: str = "",
 ) -> dict[str, Any]:
-    """Read-only scan of the main Plex music library and compute exact target playlists + diffs."""
+    """Read-only scan of the main Plex music library and compute exact target playlists, ownership & diffs."""
     root = await _plex_get_json(client, f"{cfg.url}/", cfg.token)
     machine_id = str(root.get("MediaContainer", {}).get("machineIdentifier") or "").strip()
     if not machine_id:
@@ -2320,6 +2362,7 @@ async def compute_style_playlist_plan(
     eff_sec_id = await _detect_main_music_section_id(
         client, cfg.url, cfg.token, cfg.staging_subdir, section_id or style_cfg["section_id"]
     )
+    managed_records = await _load_style_managed_records()
 
     tracks_raw = (
         await _plex_get_json(client, f"{cfg.url}/library/sections/{eff_sec_id}/all", cfg.token, params={"type": 10})
@@ -2379,22 +2422,60 @@ async def compute_style_playlist_plan(
         await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
     ).get("MediaContainer", {}).get("Metadata", []) or []
 
+    existing_by_id: dict[str, dict[str, Any]] = {}
     existing_by_title: dict[str, list[dict[str, Any]]] = {}
     for pl in pl_raw:
+        rk = str(pl.get("ratingKey") or "").strip()
         title = str(pl.get("title") or "").strip()
-        if title in STYLE_PLAYLIST_NAMES and not bool(pl.get("smart")):
+        if rk:
+            existing_by_id[rk] = pl
+        if not bool(pl.get("smart")) and title:
             existing_by_title.setdefault(title, []).append(pl)
+
+    # Check if records exist for this same server under a different section ID
+    other_section_records = sorted({
+        rec.get("section_id", "")
+        for rec in managed_records.values()
+        if rec.get("machine_id") == machine_id and rec.get("section_id") and rec.get("section_id") != eff_sec_id
+    })
 
     plan_items: list[dict[str, Any]] = []
     for name in STYLE_PLAYLIST_NAMES:
-        matches = existing_by_title.get(name) or []
-        old_pl = matches[0] if matches else None
-        old_id = str(old_pl.get("ratingKey") or "").strip() if old_pl else ""
-        old_summary = str(old_pl.get("summary") or "") if old_pl else ""
+        rec_key = _style_record_key(machine_id, eff_sec_id, name)
+        rec = managed_records.get(rec_key)
+        managed_id = str(rec.get("playlist_id") or "").strip() if rec else ""
+        pending_del_ids = [
+            pid for pid in (rec.get("pending_delete_ids") or [])
+            if pid and pid != managed_id and pid in existing_by_id
+        ] if rec else []
+
+        managed_pl = existing_by_id.get(managed_id) if (managed_id and managed_id in existing_by_id and not bool(existing_by_id[managed_id].get("smart"))) else None
+        effective_old_id = managed_id if managed_pl is not None else ""
+        old_summary = str(managed_pl.get("summary") or "") if managed_pl else ""
+
+        # Identify unmanaged private playlists sharing our target title — NEVER touch or delete them! (P0-01)
+        conflict_pls = [
+            pl for pl in (existing_by_title.get(name) or [])
+            if str(pl.get("ratingKey") or "").strip() not in ({effective_old_id} | set(pending_del_ids))
+        ]
+        conflict_ids = [str(p.get("ratingKey") or "").strip() for p in conflict_pls if p.get("ratingKey")]
+        target_title = f"{name} (Easy Music)" if conflict_ids else name
+
+        # Also check if our previously created target_title "(Easy Music)" has unmanaged conflicts
+        if target_title != name:
+            extra_conflicts = [
+                pl for pl in (existing_by_title.get(target_title) or [])
+                if str(pl.get("ratingKey") or "").strip() not in ({effective_old_id} | set(pending_del_ids))
+            ]
+            for p in extra_conflicts:
+                cid = str(p.get("ratingKey") or "").strip()
+                if cid and cid not in conflict_ids:
+                    conflict_ids.append(cid)
+
         old_keys: list[str] = []
-        if old_id:
+        if effective_old_id:
             items_meta = (
-                await _plex_get_json(client, f"{cfg.url}/playlists/{old_id}/items", cfg.token)
+                await _plex_get_json(client, f"{cfg.url}/playlists/{effective_old_id}/items", cfg.token)
             ).get("MediaContainer", {}).get("Metadata", []) or []
             old_keys = [str(m.get("ratingKey") or "").strip() for m in items_meta if m.get("ratingKey")]
 
@@ -2406,6 +2487,13 @@ async def compute_style_playlist_plan(
         dead_removed = [rk for rk in removed_ids if rk not in alive_tracks]
         reclassified_removed = [rk for rk in removed_ids if rk in alive_tracks]
 
+        # Strict ordered comparison so reordering-only updates are NEVER ignored! (P2-08)
+        same_members = (old_set == new_set) and (len(old_keys) == len(new_keys))
+        order_changed = same_members and (old_keys != new_keys)
+        cur_title = str(managed_pl.get("title") or "").strip() if managed_pl else ""
+        title_changed = bool(effective_old_id and new_keys and cur_title != target_title)
+        unchanged = (old_keys == new_keys) and not pending_del_ids and not title_changed and (bool(effective_old_id) or not new_keys)
+
         def _fmt(rk: str) -> dict[str, str]:
             info = alive_tracks.get(rk)
             if not info:
@@ -2415,8 +2503,18 @@ async def compute_style_playlist_plan(
         plan_items.append(
             {
                 "name": name,
-                "existing_id": old_id,
-                "duplicate_ids": [str(p.get("ratingKey") or "") for p in matches[1:] if p.get("ratingKey")],
+                "target_title": target_title,
+                "record_key": rec_key,
+                "existing_id": effective_old_id,
+                "managed_id": effective_old_id,
+                "pending_delete_ids": pending_del_ids,
+                "unmanaged_conflict_ids": conflict_ids,
+                "has_conflict": len(conflict_ids) > 0,
+                "conflict_warning": (
+                    f"检测到 {len(conflict_ids)} 张未确认归属的同名歌单（ID: {', '.join(conflict_ids)}），将保留不删除"
+                    if conflict_ids
+                    else ""
+                ),
                 "summary": old_summary,
                 "old_count": len(old_keys),
                 "new_count": len(new_keys),
@@ -2424,7 +2522,8 @@ async def compute_style_playlist_plan(
                 "removed_count": len(removed_ids),
                 "dead_removed_count": len(dead_removed),
                 "reclassified_removed_count": len(reclassified_removed),
-                "unchanged": (set(old_keys) == set(new_keys)) and len(old_keys) == len(new_keys) and not matches[1:],
+                "order_changed": order_changed,
+                "unchanged": unchanged,
                 "new_keys": new_keys,
                 "added_samples": [_fmt(rk) for rk in added_ids[:15]],
                 "removed_samples": [_fmt(rk) for rk in reclassified_removed[:15]],
@@ -2434,9 +2533,11 @@ async def compute_style_playlist_plan(
     return {
         "machine_id": machine_id,
         "section_id": eff_sec_id,
+        "other_section_records": other_section_records,
         "alive_tracks": len(alive_tracks),
         "skipped_daily": skipped_daily,
         "skipped_deleted": skipped_deleted,
+        "has_conflicts": any(p["has_conflict"] for p in plan_items),
         "playlists": plan_items,
     }
 
@@ -2447,7 +2548,6 @@ async def preview_style_playlists(section_id: str = "") -> dict[str, Any]:
         raise RuntimeError("请先在设置中填写 Plex 地址和 Token")
     async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), verify=False) as client:
         plan = await compute_style_playlist_plan(client, cfg, section_id=section_id)
-    # Strip raw ratingKey lists from API preview response to keep payload compact
     return {
         **plan,
         "playlists": [{k: v for k, v in p.items() if k != "new_keys"} for p in plan["playlists"]],
@@ -2458,22 +2558,73 @@ async def _rebuild_single_style_playlist(
     client: httpx.AsyncClient,
     cfg,
     machine_id: str,
+    section_id: str,
     item: dict[str, Any],
+    managed_records: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     name = item["name"]
+    target_title = item.get("target_title") or name
+    rec_key = item["record_key"]
     new_keys: list[str] = item["new_keys"]
     old_id = item["existing_id"]
-    dup_ids: list[str] = item["duplicate_ids"]
+    pending_del_ids: list[str] = list(item.get("pending_delete_ids") or [])
     summary = item["summary"]
 
     if item["unchanged"]:
-        return {"name": name, "action": "unchanged", "count": len(new_keys), "ok": True}
+        return {
+            "name": name,
+            "target_title": target_title,
+            "action": "unchanged",
+            "count": len(new_keys),
+            "order_changed": False,
+            "unmanaged_conflict_ids": item.get("unmanaged_conflict_ids") or [],
+            "ok": True,
+        }
 
+    # Empty target branch: strictly check every DELETE result and preserve failed IDs for retry! (P1-05)
     if not new_keys:
-        # Plex cannot create a 0-item static playlist; remove old empty/obsolete managed playlist cleanly
-        for pid in ([old_id] if old_id else []) + dup_ids:
-            await _delete_and_confirm_plex_playlist(client, cfg, pid)
-        return {"name": name, "action": "cleared", "count": 0, "ok": True}
+        to_delete = ([old_id] if old_id else []) + [pid for pid in pending_del_ids if pid != old_id]
+        failed_ids: list[str] = []
+        del_errors: list[str] = []
+        for pid in to_delete:
+            if not pid:
+                continue
+            d_ok, d_err = await _delete_and_confirm_plex_playlist(client, cfg, pid)
+            if not d_ok:
+                failed_ids.append(pid)
+                del_errors.append(f"#{pid}({d_err})")
+
+        if failed_ids:
+            managed_records[rec_key] = {
+                "playlist_id": failed_ids[0],
+                "title": target_title,
+                "section_id": section_id,
+                "machine_id": machine_id,
+                "style_name": name,
+                "verified_at": datetime.utcnow().isoformat(),
+                "last_count": "0",
+                "pending_delete_ids": failed_ids,
+            }
+            return {
+                "name": name,
+                "target_title": target_title,
+                "action": "clear_failed",
+                "count": 0,
+                "ok": False,
+                "failed_delete_ids": failed_ids,
+                "delete_error": "；".join(del_errors),
+                "unmanaged_conflict_ids": item.get("unmanaged_conflict_ids") or [],
+            }
+
+        managed_records.pop(rec_key, None)
+        return {
+            "name": name,
+            "target_title": target_title,
+            "action": "cleared",
+            "count": 0,
+            "ok": True,
+            "unmanaged_conflict_ids": item.get("unmanaged_conflict_ids") or [],
+        }
 
     pl_before = (
         await _plex_get_json(client, f"{cfg.url}/playlists", cfg.token, params={"playlistType": "audio"})
@@ -2481,7 +2632,7 @@ async def _rebuild_single_style_playlist(
     pre_ids = {str(p.get("ratingKey") or "").strip() for p in pl_before if p.get("ratingKey")}
 
     nonce = uuid.uuid4().hex[:8]
-    temp_title = f"{name} [EM-S-{nonce}]"
+    temp_title = f"{target_title} [EM-S-{nonce}]"
     uri = f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/{','.join(new_keys)}"
     resp = await client.post(
         f"{cfg.url}/playlists",
@@ -2532,7 +2683,7 @@ async def _rebuild_single_style_playlist(
         await _try_cleanup_temp_playlist(client, cfg, new_pl_id)
         raise RuntimeError(f"风格歌单「{name}」回读校验失败（{v_err}，{verified_cnt}/{len(new_keys)}）")
 
-    put_params: dict[str, str] = {"title": name}
+    put_params: dict[str, str] = {"title": target_title}
     if summary:
         put_params["summary"] = summary
     put_resp = await client.put(
@@ -2542,23 +2693,44 @@ async def _rebuild_single_style_playlist(
     )
     put_resp.raise_for_status()
 
-    del_errors: list[str] = []
-    for pid in ([old_id] if old_id else []) + dup_ids:
-        if pid and pid != new_pl_id:
-            d_ok, d_err = await _delete_and_confirm_plex_playlist(client, cfg, pid)
-            if not d_ok:
-                del_errors.append(f"#{pid}({d_err})")
+    # Delete ONLY previously verified managed IDs (never unmanaged private playlists!)
+    to_delete = ([old_id] if (old_id and old_id != new_pl_id) else []) + [
+        pid for pid in pending_del_ids if pid and pid != new_pl_id and pid != old_id
+    ]
+    failed_ids = []
+    del_errors = []
+    for pid in to_delete:
+        d_ok, d_err = await _delete_and_confirm_plex_playlist(client, cfg, pid)
+        if not d_ok:
+            failed_ids.append(pid)
+            del_errors.append(f"#{pid}({d_err})")
+
+    # Persist verified ownership record for new_pl_id + any pending failed deletions
+    managed_records[rec_key] = {
+        "playlist_id": new_pl_id,
+        "title": target_title,
+        "section_id": section_id,
+        "machine_id": machine_id,
+        "style_name": name,
+        "verified_at": datetime.utcnow().isoformat(),
+        "last_count": str(verified_cnt),
+        "pending_delete_ids": failed_ids,
+    }
 
     return {
         "name": name,
+        "target_title": target_title,
         "action": "rebuilt" if old_id else "created",
         "count": verified_cnt,
         "added": item["added_count"],
         "removed": item["removed_count"],
+        "order_changed": bool(item.get("order_changed")),
         "old_id": old_id,
         "new_id": new_pl_id,
         "ok": len(del_errors) == 0,
+        "failed_delete_ids": failed_ids,
         "delete_error": "；".join(del_errors),
+        "unmanaged_conflict_ids": item.get("unmanaged_conflict_ids") or [],
     }
 
 
@@ -2594,10 +2766,24 @@ async def sync_style_playlists(trigger: str = "manual", section_id: str = "") ->
         _style_state.stage = "analyzing"
         _style_state.error = ""
         _style_state.message = "正在扫描 Plex 主音乐库并计算风格分类..."
+        _style_state.last_result = {}
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), verify=False) as client:
                 plan = await compute_style_playlist_plan(client, cfg, section_id=section_id)
+
+                # Safety circuit-breaker: refuse empty library or mass wipe-out of managed playlists (P0-01)
+                if plan["alive_tracks"] == 0:
+                    raise RuntimeError("目标 Plex 音乐库当前无可用曲目，已中止风格歌单重建以防误清现有歌单")
+
+                nonempty_managed = [p for p in plan["playlists"] if p["managed_id"] and p["old_count"] > 0]
+                becoming_empty = [p for p in nonempty_managed if p["new_count"] == 0]
+                if len(nonempty_managed) >= 3 and len(becoming_empty) * 2 >= len(nonempty_managed):
+                    raise RuntimeError(
+                        f"检测到 {len(becoming_empty)}/{len(nonempty_managed)} 个已托管风格歌单将归零，疑似扫描异常或库变更，已中止自动重建"
+                    )
+
+                managed_records = await _load_style_managed_records()
                 results: list[dict[str, Any]] = []
                 updated_cnt = 0
                 failed_names: list[str] = []
@@ -2605,7 +2791,10 @@ async def sync_style_playlists(trigger: str = "manual", section_id: str = "") ->
                 _style_state.stage = "rebuilding"
                 for idx, item in enumerate(plan["playlists"], 1):
                     _style_state.message = f"正在按规则重建风格歌单 ({idx}/{len(plan['playlists'])})：{item['name']}"
-                    res = await _rebuild_single_style_playlist(client, cfg, plan["machine_id"], item)
+                    res = await _rebuild_single_style_playlist(
+                        client, cfg, plan["machine_id"], plan["section_id"], item, managed_records
+                    )
+                    await _save_style_managed_records(managed_records)
                     results.append(res)
                     if res["action"] in ("rebuilt", "created", "cleared"):
                         updated_cnt += 1
@@ -2616,11 +2805,13 @@ async def sync_style_playlists(trigger: str = "manual", section_id: str = "") ->
                 total_added = sum(p["added_count"] for p in plan["playlists"])
                 total_removed = sum(p["removed_count"] for p in plan["playlists"])
                 total_dead = sum(p["dead_removed_count"] for p in plan["playlists"])
+                conflicts_cnt = sum(1 for p in plan["playlists"] if p["has_conflict"])
                 summary = (
                     f"风格歌单重建完成：共 {plan['alive_tracks']} 首有效曲目，"
                     f"更新 {updated_cnt}/{len(plan['playlists'])} 个歌单"
                     f"（新增归类 +{total_added} · 移除 -{total_removed}，含失效清理 {total_dead}）"
-                    + (f" · 部分旧歌单删除失败：{', '.join(failed_names)}" if failed_names else "")
+                    + (f" · 保留 {conflicts_cnt} 处未确认归属同名歌单" if conflicts_cnt else "")
+                    + (f" · 以下歌单删除旧版失败：{', '.join(failed_names)}" if failed_names else "")
                 )
 
                 _style_state.stage = "completed" if all_ok else "partial"
@@ -2637,6 +2828,7 @@ async def sync_style_playlists(trigger: str = "manual", section_id: str = "") ->
                     "total_added": total_added,
                     "total_removed": total_removed,
                     "total_dead_removed": total_dead,
+                    "conflicts_count": conflicts_cnt,
                     "playlists": results,
                 }
                 await _persist_style_state()
@@ -2646,6 +2838,7 @@ async def sync_style_playlists(trigger: str = "manual", section_id: str = "") ->
             _style_state.error = str(exc)
             _style_state.message = f"风格歌单重建失败：{exc}"
             _style_state.last_sync_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _style_state.last_result = {"ok": False, "error": str(exc)}
             await _persist_style_state()
             return {"ok": False, "error": str(exc)}
         finally:
