@@ -418,3 +418,216 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(rec_mod, "AsyncSessionLocal", return_value=FakeSession([tracks, []])):
             top_artists, _, _, _ = await rec_mod._load_library_profile()
         self.assertEqual(top_artists, [("Imagine Dragons", 1)])
+
+    async def test_per_track_subdir_publish_promote_and_cleanup(self):
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from app.core.database import Base
+
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            music_root = Path(tmp)
+            staging_root = music_root / "_DailyRecommend"
+            plex._ensure_managed_staging_root(staging_root)
+            work = staging_root / ".staging" / "2026-12-28"
+            batch = staging_root / "2026-12-28"
+            work.mkdir(parents=True)
+
+            rec = DailyRecommendation(
+                source="kw",
+                song_id="101",
+                title="Hero Song",
+                artist="Artist One",
+                album="Hero Album",
+                cover_url="https://test.invalid/cover.jpg",
+                duration_ms=190000,
+                norm_key="herosong|artistone|",
+            )
+            stream = StreamResult(url="https://test.invalid/audio.wav", audio_format="wav", resolved_source="kw")
+            fake_cover = b"\xff\xd8\xff\xe0FAKEJPEG"
+
+            async def fake_client(**kwargs):
+                return httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=wav(190))))
+
+            with (
+                patch.object(plex, "resolve_cross_source_stream", AsyncMock(return_value=(stream, None))),
+                patch.object(plex, "create_http_client", fake_client),
+                patch.object(plex, "_fetch_cover_bytes", AsyncMock(return_value=fake_cover)),
+                patch.object(plex, "_fetch_lyric_for_rec", AsyncMock(return_value="[00:01.00]hello")),
+                patch.object(plex, "write_audio_tags"),
+            ):
+                fp, st = await plex._materialize_rec_track(rec, 1, work, "320k", None)
+
+            self.assertEqual(st, "downloaded")
+            self.assertIsNotNone(fp)
+            self.assertEqual(fp.parent.parent, work)
+            self.assertTrue((fp.parent / "cover.jpg").read_bytes() == fake_cover)
+            self.assertTrue(fp.with_suffix(".lrc").exists())
+
+            # Add a stray nested reserve file inside work_dir and verify it is NOT published
+            stale_dir = work / "02 - Stray - Reserve"
+            stale_dir.mkdir()
+            stale_fp = stale_dir / "02 - Stray - Reserve.wav"
+            stale_fp.write_bytes(wav(10))
+
+            rel_key = fp.relative_to(work).as_posix()
+            rel_lrc = fp.with_suffix(".lrc").relative_to(work).as_posix()
+            rel_cov = (fp.parent / "cover.jpg").relative_to(work).as_posix()
+            manifest = {
+                rel_key: {
+                    "files": [rel_key, rel_lrc, rel_cov],
+                    "origin": "downloaded",
+                    "source": "kw",
+                    "song_id": "101",
+                    "norm_key": rec.norm_key,
+                    "title": rec.title,
+                    "artist": rec.artist,
+                    "album": rec.album,
+                    "verified_duration_ms": 190000,
+                    "promoted": False,
+                },
+                stale_fp.relative_to(work).as_posix(): {"files": [stale_fp.relative_to(work).as_posix()]},
+            }
+            published = plex._publish_work_dir_to_batch_dir(work, batch, "2026-12-28", manifest, [fp])
+            pub_fp = published[0]
+            self.assertEqual(pub_fp, batch / rel_key)
+            self.assertTrue(pub_fp.is_file())
+            self.assertTrue((pub_fp.parent / "cover.jpg").is_file())
+            self.assertTrue(pub_fp.with_suffix(".lrc").is_file())
+            self.assertTrue(stale_fp.exists())
+            self.assertFalse((batch / "02 - Stray - Reserve").exists())
+
+            # Promote rated track via nested path
+            cfg = plex.PlexSyncConfig(enabled=True, url="http://plex.invalid", token="tok", section_id="16", staging_subdir="_DailyRecommend")
+            plex_meta = [{
+                "userRating": 10.0,
+                "title": "Hero Song",
+                "grandparentTitle": "Various Artists",
+                "parentTitle": "Wrong Album",
+                "Media": [{"Part": [{"file": f"/music/_DailyRecommend/2026-12-28/{rel_key}"}]}],
+            }]
+            with (
+                patch.object(plex.settings, "music_dir", tmp),
+                patch.object(plex, "AsyncSessionLocal", sessions),
+                patch.object(plex, "_fetch_section_tracks", AsyncMock(return_value=plex_meta)),
+                patch.object(plex, "register_downloaded_file", AsyncMock(return_value=None)),
+            ):
+                promoted, ok, err = await plex._promote_rated_staging_tracks(None, cfg, staging_root)
+            self.assertEqual((promoted, ok, err), (1, True, ""))
+            self.assertFalse(pub_fp.exists())
+            self.assertTrue((music_root / "Artist One" / "Hero Album" / "Hero Song.wav").is_file())
+            self.assertTrue(plex._load_batch_manifest(batch)["entries"][rel_key]["promoted"])
+
+            # Cleanup old batch should recycle leftover cover.jpg AND stale nested reserve in .staging/
+            removed, suffixes = plex._cleanup_old_staging_dirs_with_paths(staging_root, keep_date="2026-12-29")
+            self.assertEqual((removed, suffixes), (1, set()))
+            self.assertFalse(batch.exists())
+            self.assertFalse(stale_fp.exists())
+            self.assertTrue((staging_root / ".trash" / "2026-12-28" / "cover.jpg").is_file())
+            self.assertTrue((staging_root / ".trash" / "staging-2026-12-28" / "02 - Stray - Reserve.wav").is_file())
+
+    async def test_scheduled_sync_matches_nested_plex_paths(self):
+        class FakeScalarResult:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return self
+
+            def all(self):
+                return self._rows
+
+        class FakeSession:
+            def __init__(self, results):
+                self._results = list(results)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def execute(self, *args, **kwargs):
+                return FakeScalarResult(self._results.pop(0) if self._results else [])
+
+        class FakeHttpClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, *args, **kwargs):
+                return httpx.Response(200)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            recs = [
+                DailyRecommendation(
+                    batch_date="2026-12-29", batch_no=1, position=i, source="kw",
+                    song_id=str(i + 1), title=f"Track {i + 1}", artist="Tester",
+                    duration_ms=190000, norm_key=f"track{i + 1}|tester|", dismissed=False,
+                )
+                for i in range(5)
+            ]
+            cfg = plex.PlexSyncConfig(
+                enabled=True, url="http://plex.invalid", token="tok", section_id="16",
+                playlist_name="今日每日推荐", staging_subdir="_DailyRecommend",
+                promote_rated=False, auto_cleanup=False, auto_empty_trash=False,
+                auto_sync_daily=True, auto_allow_partial=False,
+            )
+
+            async def fake_materialize(rec, idx, work_dir, *args, **kwargs):
+                stem = f"{idx:02d} - Tester - {rec.title}"
+                td = work_dir / stem
+                td.mkdir(parents=True, exist_ok=True)
+                fp = td / f"{stem}.mp3"
+                fp.write_bytes(b"audio")
+                (td / "cover.jpg").write_bytes(b"img")
+                return fp, "downloaded"
+
+            async def fake_fetch_tracks(client, c):
+                return [
+                    {
+                        "ratingKey": str(200 + i),
+                        "Media": [{"Part": [{"file": f"/music/{c.staging_subdir}/2026-12-29/0{i} - Tester - Track {i}/0{i} - Tester - Track {i}.mp3"}]}],
+                    }
+                    for i in range(1, 6)
+                ]
+
+            with (
+                patch.object(plex.settings, "music_dir", tmp),
+                patch.object(plex, "load_plex_config", AsyncMock(return_value=cfg)),
+                patch.object(plex, "get_daily_recommendations", AsyncMock()),
+                patch.object(plex, "current_recommend_date", return_value="2026-12-29"),
+                patch.object(plex, "AsyncSessionLocal", return_value=FakeSession([recs, []])),
+                patch.object(plex.httpx, "AsyncClient", FakeHttpClient),
+                patch.object(plex, "_plex_get_json", AsyncMock(return_value={"MediaContainer": {"machineIdentifier": "m1"}})),
+                patch.object(plex, "_materialize_rec_track", side_effect=fake_materialize),
+                patch.object(plex, "_fetch_section_tracks", side_effect=fake_fetch_tracks),
+                patch.object(plex, "_is_plex_section_scanning", AsyncMock(return_value=False)),
+                patch.object(
+                    plex, "_update_plex_playlist",
+                    AsyncMock(return_value={
+                        "playlist_updated": True, "playlist_id": "1", "playlist_name": "今日每日推荐",
+                        "verified_in_playlist": 5, "old_playlist_deleted": True,
+                        "pending_delete_ids": [], "delete_error": "", "reused_playlist": False,
+                    }),
+                ),
+                patch.object(plex, "_persist_last_sync_state", AsyncMock()),
+            ):
+                res = await plex.sync_daily_to_plex(trigger="scheduled", scan_wait_seconds=1, allow_partial=False)
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["matched_in_plex"], 5)
+            self.assertEqual(res["verified_in_playlist"], 5)
+            batch = Path(tmp) / "_DailyRecommend" / "2026-12-29"
+            entries = plex._load_batch_manifest(batch)["entries"]
+            self.assertIn("01 - Tester - Track 1/01 - Tester - Track 1.mp3", entries)
+            self.assertIn("01 - Tester - Track 1/cover.jpg", entries["01 - Tester - Track 1/01 - Tester - Track 1.mp3"]["files"])

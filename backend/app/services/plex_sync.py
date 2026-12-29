@@ -77,6 +77,33 @@ def _load_batch_manifest(batch_dir: Path) -> Optional[dict[str, Any]]:
     return None
 
 
+def _rel_posix(base_dir: Path, path: Path) -> str:
+    return path.relative_to(base_dir).as_posix()
+
+
+def _is_under_dir(base_dir: Path, path: Path) -> bool:
+    try:
+        path.relative_to(base_dir)
+        return True
+    except ValueError:
+        return False
+
+
+def _iter_batch_audio_files(dir_path: Path) -> list[Path]:
+    """Return audio files directly inside dir_path (legacy flat) or 1-level track subdirs."""
+    out: list[Path] = []
+    if not dir_path.exists() or not dir_path.is_dir():
+        return out
+    for p in dir_path.iterdir():
+        if p.is_file() and p.suffix.lower() in _AUDIO_EXTS:
+            out.append(p)
+        elif p.is_dir() and not p.name.startswith("."):
+            for sub in p.iterdir():
+                if sub.is_file() and sub.suffix.lower() in _AUDIO_EXTS:
+                    out.append(sub)
+    return out
+
+
 def _save_batch_manifest(batch_dir: Path, batch_date: str, entries: dict[str, Any]) -> None:
     mf = batch_dir / BATCH_MANIFEST_FILE
     payload = {
@@ -450,38 +477,68 @@ async def _materialize_rec_track(
     safe_artist = sanitize_filename(rec.artist.split("&")[0].split("/")[0].strip() if rec.artist else "群星", "群星")
     safe_title = sanitize_filename(rec.title, f"Track_{pos_1based}")
     stem_prefix = f"{pos_1based:02d} - {safe_artist} - {safe_title}"
-    # A private file can share today's generated name. Keep it outside our manifest.
+
+    def _dir_name(stem: str) -> str:
+        return stem.rstrip(". ") or f"Track_{pos_1based:02d}"
+
+    # A private file or dir can share today's generated name. Keep it outside our manifest.
     if reuse_dir and reuse_dir.exists():
         published = (_load_batch_manifest(reuse_dir) or {}).get("entries", {})
         base = stem_prefix
         index = 1
-        while any(
-            (reuse_dir / f"{stem_prefix}{ext}").exists() and f"{stem_prefix}{ext}" not in published
-            for ext in _AUDIO_EXTS
-        ):
+        while True:
+            dn = _dir_name(stem_prefix)
+            flat_conflict = any(
+                (reuse_dir / f"{stem_prefix}{ext}").exists() and f"{stem_prefix}{ext}" not in published
+                for ext in _AUDIO_EXTS
+            )
+            dir_file_conflict = (reuse_dir / dn).exists() and (reuse_dir / dn).is_file()
+            nested_conflict = any(
+                (reuse_dir / dn / f"{stem_prefix}{ext}").exists()
+                and f"{dn}/{stem_prefix}{ext}" not in published
+                for ext in _AUDIO_EXTS
+            )
+            if not (flat_conflict or dir_file_conflict or nested_conflict):
+                break
             index += 1
             stem_prefix = f"{base} ({index})"
 
-    # Check if already materialized in work_dir or already-published reuse_dir with strict verification (P1-07)
+    track_dir_name = _dir_name(stem_prefix)
+    track_dir = work_dir / track_dir_name
+
+    # Check if already materialized in work_dir or already-published reuse_dir (nested first, legacy flat fallback)
     search_dirs = [work_dir]
     if reuse_dir is not None and reuse_dir != work_dir and reuse_dir.exists():
         search_dirs.append(reuse_dir)
     for d in search_dirs:
         for ext in _AUDIO_EXTS:
-            existing = d / f"{stem_prefix}{ext}"
-            if existing.exists() and existing.is_file():
-                prev_entry = (manifest_entries or {}).get(existing.name) if isinstance(manifest_entries, dict) else None
-                if await _validate_reusable_file(existing, rec, prev_entry, local_match):
-                    return existing, "reused"
-                # Corrupted/mismatched file inside private work_dir can be removed safely before re-fetching
-                if d == work_dir:
-                    existing.unlink(missing_ok=True)
+            candidates = (
+                (d / track_dir_name / f"{stem_prefix}{ext}", f"{track_dir_name}/{stem_prefix}{ext}", True),
+                (d / f"{stem_prefix}{ext}", f"{stem_prefix}{ext}", False),
+            )
+            for existing, rel_key, is_nested in candidates:
+                if existing.exists() and existing.is_file():
+                    prev_entry = None
+                    if isinstance(manifest_entries, dict):
+                        prev_entry = manifest_entries.get(rel_key) or (manifest_entries.get(existing.name) if not is_nested else None)
+                    if await _validate_reusable_file(existing, rec, prev_entry, local_match):
+                        return existing, "reused"
+                    # Corrupted/mismatched file inside private work_dir can be removed safely before re-fetching
+                    if d == work_dir:
+                        existing.unlink(missing_ok=True)
+                        if is_nested and existing.parent.exists():
+                            try:
+                                if not any(existing.parent.iterdir()):
+                                    existing.parent.rmdir()
+                            except OSError:
+                                pass
 
-    # If already in local library, hard-link (or copy) into work_dir so standalone Plex libraries see all tracks
+    # If already in local library, hard-link (or copy) into per-track subdir so Plex creates a distinct album/cover
     if local_match:
         src_fp = Path(settings.music_dir) / local_match.rel_path
         if src_fp.is_file() and (await asyncio.to_thread(verify_audio_file, src_fp, rec.duration_ms or 0))[0]:
-            dst_fp = work_dir / f"{stem_prefix}{src_fp.suffix.lower()}"
+            track_dir.mkdir(parents=True, exist_ok=True)
+            dst_fp = track_dir / f"{stem_prefix}{src_fp.suffix.lower()}"
             try:
                 os.link(src_fp, dst_fp)
             except OSError:
@@ -494,6 +551,14 @@ async def _materialize_rec_track(
                         os.link(src_lrc, dst_lrc)
                     except OSError:
                         shutil.copy2(src_lrc, dst_lrc)
+            src_cover = src_fp.parent / "cover.jpg"
+            if src_cover.is_file():
+                dst_cover = track_dir / "cover.jpg"
+                if not dst_cover.exists():
+                    try:
+                        os.link(src_cover, dst_cover)
+                    except OSError:
+                        shutil.copy2(src_cover, dst_cover)
             return dst_fp, "linked_local"
 
     health = health or _BatchHealth()
@@ -525,7 +590,8 @@ async def _materialize_rec_track(
         ext = (stream_res.audio_format or "mp3").lstrip(".").lower()
         if f".{ext}" not in _AUDIO_EXTS:
             ext = "mp3"
-        part_path = work_dir / f"{stem_prefix}.{ext}.part"
+        track_dir.mkdir(parents=True, exist_ok=True)
+        part_path = track_dir / f"{stem_prefix}.{ext}.part"
 
         try:
             is_ov = source == "ytmusic"
@@ -551,10 +617,10 @@ async def _materialize_rec_track(
                 health.kw_short_streak = 0
 
             real_ext = (ver_info.get("format") or ext).lstrip(".").lower()
-            final_path = work_dir / f"{stem_prefix}.{real_ext}"
+            final_path = track_dir / f"{stem_prefix}.{real_ext}"
             part_path.replace(final_path)
 
-            # Fetch cover & lyric and write clean tags so Plexamp displays rich metadata & synced lyrics
+            # Fetch cover & lyric and write clean tags + sibling cover.jpg so Plexamp displays distinct covers & synced lyrics
             cover_bytes, lrc_text = await asyncio.gather(
                 _fetch_cover_bytes(rec.cover_url),
                 _fetch_lyric_for_rec(rec, stream_res.resolved_source or rec.source, stream_res.resolved_song_id or rec.song_id),
@@ -571,6 +637,8 @@ async def _materialize_rec_track(
             )
             if lrc_text:
                 final_path.with_suffix(".lrc").write_text(lrc_text, encoding="utf-8")
+            if cover_bytes:
+                (track_dir / "cover.jpg").write_bytes(cover_bytes)
 
             return final_path, "downloaded"
         except httpx.HTTPStatusError as exc:
@@ -584,6 +652,11 @@ async def _materialize_rec_track(
             part_path.unlink(missing_ok=True)
             continue
 
+    try:
+        if track_dir.exists() and not any(track_dir.iterdir()):
+            track_dir.rmdir()
+    except OSError:
+        pass
     return None, "failed"
 
 
@@ -673,13 +746,19 @@ async def _promote_rated_staging_tracks(
             if not local_file.exists():
                 continue
 
-            batch_dir = local_file.parent
+            rel_parts = [p for p in rel_after.split("/") if p]
+            if len(rel_parts) < 2:
+                continue
+            batch_dir = staging_root / rel_parts[0]
+            rel_key = "/".join(rel_parts[1:])
             manifest = _load_batch_manifest(batch_dir)
             if manifest is None:
                 # Never touch unmanaged files outside Easy Music batch manifests (P0-01)
                 continue
             entries = manifest.get("entries") or {}
-            entry = entries.get(local_file.name)
+            entry = entries.get(rel_key)
+            if not isinstance(entry, dict) and len(rel_parts) == 2:
+                entry = entries.get(local_file.name)
             if not isinstance(entry, dict):
                 continue
             if entry.get("promoted"):
@@ -745,6 +824,12 @@ async def _promote_rated_staging_tracks(
                     dst_lrc = final_target.with_suffix(".lrc")
                     if not dst_lrc.exists():
                         shutil.move(str(src_lrc), str(dst_lrc))
+                if local_file.parent != batch_dir and local_file.parent.exists():
+                    try:
+                        if not any(local_file.parent.iterdir()):
+                            local_file.parent.rmdir()
+                    except OSError:
+                        pass
                 new_row = await register_downloaded_file(final_target)
                 if new_row:
                     async with AsyncSessionLocal() as session:
@@ -849,6 +934,12 @@ def _cleanup_old_staging_dirs_with_paths(
                         if src.suffix.lower() in _AUDIO_EXTS:
                             removed += 1
                             removed_suffixes.add(rel_suffix)
+                        if src.parent != child and src.parent.exists():
+                            try:
+                                if not any(src.parent.iterdir()):
+                                    src.parent.rmdir()
+                            except OSError:
+                                pass
                 if still_kept:
                     remaining_entries[fname] = entry
             if remaining_entries:
@@ -886,6 +977,12 @@ def _cleanup_old_staging_dirs_with_paths(
                             _record_trashed_file(batch_trash, dst.name, f"staging-{child.name}", moved_at=now_utc)
                             if src.suffix.lower() in _AUDIO_EXTS:
                                 removed += 1
+                            if src.parent != child and src.parent.exists():
+                                try:
+                                    if not any(src.parent.iterdir()):
+                                        src.parent.rmdir()
+                                except OSError:
+                                    pass
                 (child / BATCH_MANIFEST_FILE).unlink(missing_ok=True)
                 if not any(child.iterdir()):
                     child.rmdir()
@@ -998,18 +1095,25 @@ def _publish_work_dir_to_batch_dir(
       from `work_dir` into `batch_dir`, merges the manifest, and removes empty `work_dir`.
     """
     # Remove any stray incomplete `.part` files before exposing work_dir to Plex
-    for stray_part in list(work_dir.glob("*.part")):
+    for stray_part in list(work_dir.rglob("*.part")):
         stray_part.unlink(missing_ok=True)
+
+    def _entry_key(fp: Path) -> str:
+        if _is_under_dir(work_dir, fp):
+            return _rel_posix(work_dir, fp)
+        if batch_dir.exists() and _is_under_dir(batch_dir, fp):
+            return _rel_posix(batch_dir, fp)
+        return fp.name
 
     # A retry may recover an original after a reserve was staged. Never expose
     # obsolete staging files to Plex by renaming the entire directory in that case.
-    selected = {fp.name for fp in ordered_files if fp is not None}
-    stray_audio = any(p.suffix.lower() in _AUDIO_EXTS and p.name not in selected for p in work_dir.iterdir())
+    selected = {_entry_key(fp) for fp in ordered_files if fp is not None}
+    stray_audio = any(_rel_posix(work_dir, p) not in selected for p in _iter_batch_audio_files(work_dir))
     if not batch_dir.exists() and not stray_audio:
         _save_batch_manifest(work_dir, batch_date, {k: v for k, v in manifest_entries.items() if k in selected})
         try:
             work_dir.replace(batch_dir)
-            return [batch_dir / fp.name if fp is not None else None for fp in ordered_files]
+            return [batch_dir / _entry_key(fp) if fp is not None else None for fp in ordered_files]
         except OSError:
             pass
 
@@ -1021,17 +1125,19 @@ def _publish_work_dir_to_batch_dir(
         if fp is None:
             updated_ordered.append(None)
             continue
-        if fp.parent == batch_dir:
+        if _is_under_dir(batch_dir, fp):
             updated_ordered.append(fp)
             continue
-        dst_fp = batch_dir / fp.name
+        rel_key = _entry_key(fp)
+        dst_fp = batch_dir / rel_key
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
         if dst_fp.exists():
-            prior = published.get(fp.name)
-            if not isinstance(prior, dict) or fp.name not in prior.get("files", []) or dst_fp.is_symlink():
-                raise RuntimeError(f"发布时发现未受管同名文件，已保留原件：{fp.name}")
-            expected = int(manifest_entries[fp.name].get("verified_duration_ms") or 0)
+            prior = published.get(rel_key)
+            if not isinstance(prior, dict) or rel_key not in prior.get("files", []) or dst_fp.is_symlink():
+                raise RuntimeError(f"发布时发现未受管同名文件，已保留原件：{rel_key}")
+            expected = int(manifest_entries[rel_key].get("verified_duration_ms") or 0)
             if not verify_audio_file(fp, expected)[0]:
-                raise RuntimeError(f"修复音频未通过发布校验：{fp.name}")
+                raise RuntimeError(f"修复音频未通过发布校验：{rel_key}")
             trash_root = batch_dir.parent / STAGING_TRASH_DIR
             _ensure_plexignore(trash_root)
             backup_dir = trash_root / batch_date
@@ -1042,13 +1148,23 @@ def _publish_work_dir_to_batch_dir(
             fp.replace(dst_fp)
             if not verify_audio_file(dst_fp, expected)[0]:
                 backup.replace(dst_fp)
-                raise RuntimeError(f"发布后校验失败，已恢复原件：{fp.name}")
+                raise RuntimeError(f"发布后校验失败，已恢复原件：{rel_key}")
         else:
             shutil.move(str(fp), str(dst_fp))
         src_lrc = fp.with_suffix(".lrc")
         dst_lrc = dst_fp.with_suffix(".lrc")
         if src_lrc.exists() and not dst_lrc.exists():
             shutil.move(str(src_lrc), str(dst_lrc))
+        if fp.parent != work_dir:
+            src_cover = fp.parent / "cover.jpg"
+            dst_cover = dst_fp.parent / "cover.jpg"
+            if src_cover.exists() and not dst_cover.exists():
+                shutil.move(str(src_cover), str(dst_cover))
+            try:
+                if fp.parent.exists() and not any(fp.parent.iterdir()):
+                    fp.parent.rmdir()
+            except OSError:
+                pass
         updated_ordered.append(dst_fp)
 
     published.update({k: v for k, v in manifest_entries.items() if k in selected})
@@ -1859,10 +1975,14 @@ async def sync_daily_to_plex(
                         )
                         ordered_files[idx] = fp
                         if fp is not None:
-                            tracked = [fp.name]
+                            base_root = batch_dir if (batch_dir.exists() and _is_under_dir(batch_dir, fp)) else work_dir
+                            rel_key = _rel_posix(base_root, fp)
+                            tracked = [rel_key]
                             if fp.with_suffix(".lrc").exists():
-                                tracked.append(fp.with_suffix(".lrc").name)
-                            prev_entry = manifest_entries.get(fp.name) or {}
+                                tracked.append(_rel_posix(base_root, fp.with_suffix(".lrc")))
+                            if fp.parent != base_root and (fp.parent / "cover.jpg").exists():
+                                tracked.append(_rel_posix(base_root, fp.parent / "cover.jpg"))
+                            prev_entry = manifest_entries.get(rel_key) or manifest_entries.get(fp.name) or {}
                             origin_kind = (
                                 "linked_local"
                                 if (st == "linked_local" or loc_match is not None or prev_entry.get("origin") == "linked_local")
@@ -1873,7 +1993,7 @@ async def sync_daily_to_plex(
                                 fsize, fmtime = fstat.st_size, fstat.st_mtime
                             except OSError:
                                 fsize, fmtime = 0, 0.0
-                            manifest_entries[fp.name] = {
+                            manifest_entries[rel_key] = {
                                 "files": tracked,
                                 "origin": origin_kind,
                                 "source": rec_item.source or prev_entry.get("source") or "",
@@ -1968,8 +2088,12 @@ async def sync_daily_to_plex(
                     headers=_plex_headers(cfg.token),
                 )
 
-                # Match STRICTLY by /{staging_subdir}/{batch_date}/{filename} — never fall back to bare filename (B)
-                expected_full_suffixes = [f"/{cfg.staging_subdir}/{batch_date}/{fp.name}".lower() for fp in ready_files]
+                # Match STRICTLY by /{staging_subdir}/{batch_date}/{rel_path} — supports per-track subdirs & legacy flat
+                expected_full_suffixes = [
+                    f"/{cfg.staging_subdir}/{batch_date}/{_rel_posix(batch_dir, fp)}".lower()
+                    for fp in ready_files
+                ]
+                subdir_marker = f"/{cfg.staging_subdir.lower()}/"
                 matched_keys: list[str] = []
                 matched_plex_paths: set[str] = set()
 
@@ -1988,9 +2112,9 @@ async def sync_daily_to_plex(
                             continue
                         for raw_fp in _extract_track_filepaths(m):
                             norm = raw_fp.replace("\\", "/").lower()
-                            parts = [p for p in norm.split("/") if p]
-                            if len(parts) >= 3:
-                                managed_key = f"/{parts[-3]}/{parts[-2]}/{parts[-1]}"
+                            idx_m = norm.find(subdir_marker)
+                            if idx_m >= 0:
+                                managed_key = norm[idx_m:]
                                 by_managed_suffix[managed_key] = (rk, norm)
 
                     matched_keys = []
