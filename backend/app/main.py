@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -25,8 +26,8 @@ from app.services.downloader import download_manager
 from app.services.library import scan_music_library
 from app.services.parser import sync_monitor
 from app.services.plex_style_playlists import load_style_config, sync_style_playlists
-from app.services.plex_sync import load_plex_config, sync_daily_to_plex
-from app.services.recommend import get_daily_recommendations
+from app.services.plex_sync import get_plex_sync_status, load_plex_config, sync_daily_to_plex
+from app.services.recommend import current_recommend_date, get_daily_recommendations
 
 scheduler = AsyncIOScheduler()
 
@@ -61,13 +62,25 @@ async def _scheduled_qq_refresh() -> None:
             await registry.update_source("qqvip", cookie=new_cookie)
 
 
-async def _scheduled_plex_daily_sync() -> None:
+async def _scheduled_plex_daily_sync(attempt: int = 0, previous_run: str = "", day: str = "") -> None:
     cfg = await load_plex_config()
-    if cfg.enabled and cfg.auto_sync_daily and cfg.url and cfg.token and cfg.section_id:
-        try:
-            await sync_daily_to_plex(trigger="scheduled")
-        except Exception as exc:
-            print(f"[Easy Music] Plex daily sync failed: {exc}")
+    if not (cfg.enabled and cfg.auto_sync_daily and cfg.url and cfg.token and cfg.section_id):
+        return
+    status = get_plex_sync_status()
+    if status["running"] or (attempt and (
+        day != current_recommend_date() or previous_run != status["run_id"]
+    )):
+        return
+    result = await sync_daily_to_plex(trigger="scheduled")
+    # Never replay a verified publication because of a later cleanup error.
+    if (attempt < 3 and result.get("failed_stage") and not result.get("verified_in_playlist")
+            and result.get("batch_date") == current_recommend_date()):
+        scheduler.add_job(
+            _scheduled_plex_daily_sync, "date",
+            run_date=datetime.now(timezone.utc) + timedelta(minutes=30),
+            args=[attempt + 1, result["run_id"], result["batch_date"]],
+            id="plex_daily_retry", replace_existing=True, misfire_grace_time=600,
+        )
 
 
 async def _scheduled_plex_style_sync() -> None:

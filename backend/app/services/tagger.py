@@ -214,7 +214,7 @@ def verify_audio_file(
         duration_ms = int(getattr(audio.info, "length", 0) * 1000)
         bitrate_kbps = int(getattr(audio.info, "bitrate", 0) // 1000)
         if duration_ms < 5_000:
-            return False, {"reason": f"音频时长异常 ({duration_ms // 1000}s)"}
+            return False, {"reason": f"音频时长异常 ({duration_ms // 1000}s)", "duration_ms": duration_ms}
 
         integrity_err = _verify_container_integrity(file_path, real_fmt, actual_size, duration_ms, bitrate_kbps)
         if integrity_err:

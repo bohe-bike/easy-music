@@ -25,7 +25,7 @@ from app.providers.registry import registry
 from app.services.library import register_downloaded_file
 from app.services.lrclib import fetch_lrclib_lyric
 from app.services.matcher import evaluate_candidates
-from app.services.recommend import current_recommend_date, get_daily_recommendations
+from app.services.recommend import current_recommend_date, get_daily_recommendations, load_reserves
 from app.services.stream_fallback import resolve_cross_source_stream
 from app.services.tagger import build_target_path, sanitize_filename, verify_audio_file, write_audio_tags
 
@@ -410,6 +410,27 @@ async def _validate_reusable_file(
     return ok_ver
 
 
+@dataclass
+class _BatchHealth:
+    # Shared only by workers of this sync. Never change the user's provider order.
+    kw_short_streak: int = 0
+    kw_last: bool = False
+    reasons: dict[str, int] = field(default_factory=dict)
+
+    def record(self, reason: str) -> None:
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+    def rejected(self, source: str, expected: int, info: dict) -> None:
+        actual = info.get("duration_ms")
+        if source == "kw" and actual and actual <= 35000 and actual * 2 < expected:
+            self.record("酷我疑似提示音")
+            self.kw_short_streak += 1
+            if self.kw_short_streak >= 3:
+                self.kw_last = True
+        else:
+            self.record("音频校验失败")
+
+
 async def _materialize_rec_track(
     rec: DailyRecommendation,
     pos_1based: int,
@@ -418,6 +439,7 @@ async def _materialize_rec_track(
     local_match: Optional[LibraryTrack],
     reuse_dir: Optional[Path] = None,
     manifest_entries: Optional[dict[str, Any]] = None,
+    health: Optional[_BatchHealth] = None,
 ) -> tuple[Optional[Path], str]:
     """
     Ensure a daily recommendation track exists inside `work_dir` (or already in `reuse_dir`).
@@ -474,11 +496,13 @@ async def _materialize_rec_track(
                         shutil.copy2(src_lrc, dst_lrc)
             return dst_fp, "linked_local"
 
-    # Download cross-source full audio into work_dir.
-    # If the primary stream yields a bad HTTP response or fails audio verification (e.g. a 6s
-    # copyright/VIP notice stub MP3 from Kuwo), automatically retry once with skip_primary=True.
-    for attempt_skip_primary in (False, True):
-        stream_res, _ = await resolve_cross_source_stream(
+    health = health or _BatchHealth()
+    tried: set[str] = set()
+    defer_kw = health.kw_last
+    # Try other sources first during a streak, but keep Kuwo as a last resort.
+    for attempt in range(3 if defer_kw else 2):
+        excluded = tried | ({"kw"} if defer_kw and attempt == 0 else set())
+        stream_res, alt = await resolve_cross_source_stream(
             source=rec.source,
             song_id=rec.song_id,
             title=rec.title,
@@ -486,13 +510,17 @@ async def _materialize_rec_track(
             album=rec.album,
             duration_ms=rec.duration_ms,
             quality=quality,
-            skip_primary=attempt_skip_primary,
-            use_cache=not attempt_skip_primary,
+            excluded_sources=frozenset(excluded),
+            use_cache=not excluded,
         )
         if not stream_res or not stream_res.url or stream_res.is_trial:
-            if attempt_skip_primary:
-                return None, "failed"
-            continue
+            if defer_kw and attempt == 0:
+                continue
+            health.record("仅有试听版" if stream_res and stream_res.is_trial else "无可用音源")
+            break
+
+        source = stream_res.resolved_source or (alt.source if alt else rec.source)
+        tried.add(source)
 
         ext = (stream_res.audio_format or "mp3").lstrip(".").lower()
         if f".{ext}" not in _AUDIO_EXTS:
@@ -500,7 +528,7 @@ async def _materialize_rec_track(
         part_path = work_dir / f"{stem_prefix}.{ext}.part"
 
         try:
-            is_ov = (stream_res.resolved_source or rec.source) == "ytmusic"
+            is_ov = source == "ytmusic"
             client = await create_http_client(
                 overseas=is_ov,
                 url_hint=stream_res.url,
@@ -516,8 +544,11 @@ async def _materialize_rec_track(
 
             ok_ver, ver_info = await asyncio.to_thread(verify_audio_file, part_path, rec.duration_ms or 0)
             if not ok_ver:
+                health.rejected(source, rec.duration_ms or 0, ver_info)
                 part_path.unlink(missing_ok=True)
                 continue
+            if source == "kw":
+                health.kw_short_streak = 0
 
             real_ext = (ver_info.get("format") or ext).lstrip(".").lower()
             final_path = work_dir / f"{stem_prefix}.{real_ext}"
@@ -542,7 +573,14 @@ async def _materialize_rec_track(
                 final_path.with_suffix(".lrc").write_text(lrc_text, encoding="utf-8")
 
             return final_path, "downloaded"
+        except httpx.HTTPStatusError as exc:
+            health.record(f"音源 HTTP {exc.response.status_code}")
+            part_path.unlink(missing_ok=True)
+        except httpx.RequestError:
+            health.record("音源网络异常")
+            part_path.unlink(missing_ok=True)
         except Exception:
+            health.record("音频处理失败")
             part_path.unlink(missing_ok=True)
             continue
 
@@ -963,15 +1001,19 @@ def _publish_work_dir_to_batch_dir(
     for stray_part in list(work_dir.glob("*.part")):
         stray_part.unlink(missing_ok=True)
 
-    _save_batch_manifest(work_dir, batch_date, manifest_entries)
-
-    if not batch_dir.exists():
+    # A retry may recover an original after a reserve was staged. Never expose
+    # obsolete staging files to Plex by renaming the entire directory in that case.
+    selected = {fp.name for fp in ordered_files if fp is not None}
+    stray_audio = any(p.suffix.lower() in _AUDIO_EXTS and p.name not in selected for p in work_dir.iterdir())
+    if not batch_dir.exists() and not stray_audio:
+        _save_batch_manifest(work_dir, batch_date, {k: v for k, v in manifest_entries.items() if k in selected})
         try:
             work_dir.replace(batch_dir)
             return [batch_dir / fp.name if fp is not None else None for fp in ordered_files]
         except OSError:
-            batch_dir.mkdir(parents=True, exist_ok=True)
+            pass
 
+    batch_dir.mkdir(parents=True, exist_ok=True)
     # Only the previously published manifest proves ownership, not the incoming one.
     published = (_load_batch_manifest(batch_dir) or {}).get("entries", {})
     updated_ordered: list[Optional[Path]] = []
@@ -1009,8 +1051,12 @@ def _publish_work_dir_to_batch_dir(
             shutil.move(str(src_lrc), str(dst_lrc))
         updated_ordered.append(dst_fp)
 
-    _save_batch_manifest(batch_dir, batch_date, manifest_entries)
-    (work_dir / BATCH_MANIFEST_FILE).unlink(missing_ok=True)
+    published.update({k: v for k, v in manifest_entries.items() if k in selected})
+    _save_batch_manifest(batch_dir, batch_date, published)
+    if stray_audio:
+        _save_batch_manifest(work_dir, batch_date, {k: v for k, v in manifest_entries.items() if (work_dir / k).is_file()})
+    else:
+        (work_dir / BATCH_MANIFEST_FILE).unlink(missing_ok=True)
     try:
         if work_dir.exists() and not any(work_dir.iterdir()):
             work_dir.rmdir()
@@ -1683,6 +1729,8 @@ async def sync_daily_to_plex(
         linked_local = 0
         reused = 0
         failed = 0
+        health = _BatchHealth()
+        replacements = 0
         total_recs = 0
         prepared_count = 0
         matched_in_plex = 0
@@ -1736,7 +1784,6 @@ async def sync_daily_to_plex(
                                 select(DailyRecommendation)
                                 .where(
                                     DailyRecommendation.batch_date == batch_date,
-                                    DailyRecommendation.dismissed == False,  # noqa: E712
                                 )
                                 .order_by(DailyRecommendation.batch_no.desc(), DailyRecommendation.position.asc())
                             )
@@ -1746,7 +1793,7 @@ async def sync_daily_to_plex(
                     )
                     if recs:
                         latest_b = max(r.batch_no for r in recs)
-                        recs = [r for r in recs if r.batch_no == latest_b]
+                        recs = [r for r in recs if r.batch_no == latest_b and not r.dismissed]
                         recs.sort(key=lambda r: r.position)
 
                     nks = [r.norm_key for r in recs if r.norm_key]
@@ -1796,8 +1843,8 @@ async def sync_daily_to_plex(
                 sem = asyncio.Semaphore(3)
                 ordered_files: list[Optional[Path]] = [None] * len(recs)
 
-                async def _worker(idx: int, rec_item: DailyRecommendation) -> None:
-                    nonlocal downloaded, linked_local, reused, failed
+                async def _worker(idx: int, rec_item: DailyRecommendation, *, reserve: bool = False) -> None:
+                    nonlocal downloaded, linked_local, reused, failed, replacements
                     async with sem:
                         loc_match = local_map.get(rec_item.norm_key)
                         fp, st = await _materialize_rec_track(
@@ -1808,6 +1855,7 @@ async def sync_daily_to_plex(
                             loc_match,
                             reuse_dir=batch_dir if batch_dir.exists() else None,
                             manifest_entries=manifest_entries,
+                            health=health,
                         )
                         ordered_files[idx] = fp
                         if fp is not None:
@@ -1846,12 +1894,27 @@ async def sync_daily_to_plex(
                             linked_local += 1
                         elif st == "reused":
                             reused += 1
-                        else:
+                        elif not reserve:
                             failed += 1
-                        _sync_state.progress += 1
-                        _sync_state.message = f"正在准备今日推荐音频 ({_sync_state.progress}/{len(recs)})..."
+                        if not reserve:
+                            _sync_state.progress += 1
+                            _sync_state.message = f"正在准备今日推荐音频 ({_sync_state.progress}/{len(recs)})..."
+                        elif fp is not None:
+                            replacements += 1
+                            failed -= 1
 
                 await asyncio.gather(*(_worker(i, r) for i, r in enumerate(recs)))
+                if failed and trigger == "scheduled":
+                    reserves = await load_reserves(batch_date, latest_b)
+                    if health.kw_last:
+                        reserves.sort(key=lambda r: r.source == "kw")
+                    # One candidate per vacant slot per round. A failed reserve never
+                    # increases the denominator or weakens the partial-publish gate.
+                    while reserves and failed:
+                        holes = [i for i, fp in enumerate(ordered_files) if fp is None]
+                        group, reserves = reserves[:len(holes)], reserves[len(holes):]
+                        _sync_state.message = f"正在用备用曲目补位，剩余 {failed} 首"
+                        await asyncio.gather(*(_worker(i, r, reserve=True) for i, r in zip(holes, group)))
                 _save_batch_manifest(work_dir, batch_date, manifest_entries)
 
                 ready_files = [fp for fp in ordered_files if fp is not None]
@@ -2073,6 +2136,9 @@ async def sync_daily_to_plex(
                 _sync_state.last_batch_date = batch_date
                 _sync_state.last_result = {
                     "ok": sync_ok,
+                    "replacements": replacements,
+                    "source_issues": health.reasons,
+                    "kw_deprioritized": health.kw_last,
                     "run_id": run_id,
                     "partial_success": partial_success,
                     "partial_prepare_blocked": False,
@@ -2106,6 +2172,7 @@ async def sync_daily_to_plex(
                 return _sync_state.last_result
 
         except Exception as exc:
+            failed_stage = _sync_state.stage
             _sync_state.stage = "error"
             _sync_state.error = str(exc)
             _sync_state.message = f"同步失败：{exc}"
@@ -2113,6 +2180,10 @@ async def sync_daily_to_plex(
             _sync_state.last_batch_date = batch_date
             _sync_state.last_result = {
                 "ok": False,
+                "failed_stage": failed_stage,
+                "replacements": replacements,
+                "source_issues": health.reasons,
+                "kw_deprioritized": health.kw_last,
                 "run_id": run_id,
                 "stage": _sync_state.stage,
                 "error": str(exc),
