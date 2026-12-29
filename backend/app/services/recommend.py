@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from collections import Counter
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, func, select
 
-from app.core.auth import get_setting_value
+from app.core.auth import get_setting_value, set_setting_value
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.db_models import DailyRecommendation, DislikedTrack, LibraryTrack
@@ -235,7 +236,7 @@ async def _generate_candidates(
         # Pick diverse artists from top 25
         pool = top_artists[:25]
         random.shuffle(pool)
-        selected_artists = pool[: min(10, len(pool))]
+        selected_artists = pool[:max(10, (target_count + 2) // 3)]
         for artist_name, count in selected_artists:
             if len(results) >= target_count:
                 break
@@ -259,8 +260,49 @@ async def _generate_candidates(
     return results[:target_count]
 
 
+DAILY_SIZE = 25
+POOL_SIZE = 40
+_batch_lock = asyncio.Lock()
+
+
+async def _save_batch(session, day: str, number: int, candidates: list[dict]) -> None:
+    for idx, item in enumerate(candidates[:DAILY_SIZE]):
+        session.add(DailyRecommendation(batch_date=day, batch_no=number, position=idx, **item))
+    # Only the newest batch needs reserves. Don't expose them as recommendations or
+    # change the identity of a song the user may already be playing or dismissing.
+    pool = {"date": day, "batch": number, "items": candidates[DAILY_SIZE:POOL_SIZE]}
+    await set_setting_value(session, "recommend.reserve", json.dumps(pool, ensure_ascii=False), commit=False)
+    await session.commit()
+
+
+async def load_reserves(day: str, number: int) -> list[DailyRecommendation]:
+    async with AsyncSessionLocal() as session:
+        pool = json.loads(await get_setting_value(session, "recommend.reserve", "{}"))
+        if pool.get("date") != day or pool.get("batch") != number:
+            return []
+        blocked = set(await session.scalars(select(DailyRecommendation.norm_key).where(
+            DailyRecommendation.batch_date == day
+        )))
+        blocked.update(await session.scalars(select(DislikedTrack.norm_key)))
+        blocked.update(await session.scalars(select(LibraryTrack.norm_key).where(LibraryTrack.is_offline.is_(False))))
+    reserves = []
+    for item in pool["items"]:
+        key = item["norm_key"]
+        if key and key not in blocked and registry.is_enabled(item["source"]):
+            reserves.append(DailyRecommendation(batch_date=day, batch_no=number, **item))
+            blocked.add(key)
+    return reserves
+
+
 async def get_daily_recommendations(batch_no: Optional[int] = None) -> dict[str, Any]:
     """Return today's cached batch (auto-generating if missed 06:00); supports viewing previous batch."""
+    # Slow upstreams can leave the 06:00 generator running at the 06:05 Plex sync.
+    # Serialize the read/create path so both callers share one batch and one pool.
+    async with _batch_lock:
+        return await _get_daily_recommendations(batch_no)
+
+
+async def _get_daily_recommendations(batch_no: Optional[int] = None) -> dict[str, Any]:
     today = current_recommend_date()
     top_artists, lib_tracks, in_lib_keys, _ = await _load_library_profile()
 
@@ -274,12 +316,10 @@ async def get_daily_recommendations(batch_no: Optional[int] = None) -> dict[str,
         if latest_batch_no == 0 and lib_tracks:
             # Generate first batch for today
             mode = await get_setting_value(session, "recommend.mode", "balanced")
-            candidates = await _generate_candidates(target_count=25, mode=mode)
+            candidates = await _generate_candidates(target_count=POOL_SIZE, mode=mode)
             if candidates:
                 latest_batch_no = 1
-                for idx, c in enumerate(candidates):
-                    session.add(DailyRecommendation(batch_date=today, batch_no=1, position=idx, **c))
-                await session.commit()
+                await _save_batch(session, today, 1, candidates)
 
         target_batch = batch_no if (batch_no and batch_no <= latest_batch_no) else latest_batch_no
         rows: list[DailyRecommendation] = []
@@ -337,6 +377,11 @@ async def get_daily_recommendations(batch_no: Optional[int] = None) -> dict[str,
 
 async def refresh_daily_recommendations(mode: Optional[str] = None) -> dict[str, Any]:
     """Generate a new batch ('换一批'); only replaces current batch if generation succeeds (§4.1)."""
+    async with _batch_lock:
+        return await _refresh_daily_recommendations(mode)
+
+
+async def _refresh_daily_recommendations(mode: Optional[str]) -> dict[str, Any]:
     today = current_recommend_date()
     async with AsyncSessionLocal() as session:
         active_mode = mode or await get_setting_value(session, "recommend.mode", "balanced")
@@ -355,21 +400,19 @@ async def refresh_daily_recommendations(mode: Optional[str] = None) -> dict[str,
         )
         next_batch = (max_batch_res.scalar() or 0) + 1
 
-    candidates = await _generate_candidates(target_count=25, mode=active_mode, exclude_keys=prev_keys)
+    candidates = await _generate_candidates(target_count=POOL_SIZE, mode=active_mode, exclude_keys=prev_keys)
     if not candidates:
         # Retry without excluding today's keys if pool was exhausted
-        candidates = await _generate_candidates(target_count=25, mode=active_mode)
+        candidates = await _generate_candidates(target_count=POOL_SIZE, mode=active_mode)
     if not candidates:
-        data = await get_daily_recommendations()
+        data = await _get_daily_recommendations()
         data["refresh_error"] = "换批失败，已保留当前推荐列表"
         return data
 
     async with AsyncSessionLocal() as session:
-        for idx, c in enumerate(candidates):
-            session.add(DailyRecommendation(batch_date=today, batch_no=next_batch, position=idx, **c))
-        await session.commit()
+        await _save_batch(session, today, next_batch, candidates)
 
-    return await get_daily_recommendations(batch_no=next_batch)
+    return await _get_daily_recommendations(batch_no=next_batch)
 
 
 async def dismiss_recommendation(rec_id: int) -> dict[str, Any]:
