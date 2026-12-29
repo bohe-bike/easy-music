@@ -1,3 +1,4 @@
+import asyncio
 import io
 import tempfile
 import unittest
@@ -22,6 +23,97 @@ def wav(seconds):
 
 
 class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reserve_pool_is_private_and_filters_new_library_entries(self):
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from app.core.database import Base
+
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        items = [dict(source="kw", song_id=str(i), title=str(i), norm_key=str(i)) for i in range(40)]
+        with (
+            patch.object(rec_mod, "AsyncSessionLocal", sessions),
+            patch.object(rec_mod, "_batch_lock", asyncio.Lock()),
+            patch.object(rec_mod, "current_recommend_date", return_value="2026-12-29"),
+            patch.object(rec_mod, "_load_library_profile", AsyncMock(return_value=([], [LibraryTrack()], set(), set()))),
+            patch.object(rec_mod, "_generate_candidates", AsyncMock(return_value=items)) as generate,
+        ):
+            first, second = await asyncio.gather(
+                rec_mod.get_daily_recommendations(), rec_mod.get_daily_recommendations()
+            )
+            generate.assert_awaited_once_with(target_count=40, mode="balanced")
+            self.assertEqual(first["items"], second["items"])
+            self.assertEqual(len(first["items"]), 25)
+        async with sessions() as session:
+            self.assertEqual(len((await session.scalars(select(DailyRecommendation))).all()), 25)
+            session.add(LibraryTrack(rel_path="test.wav", title="25", norm_key="25"))
+            await session.commit()
+        with patch.object(rec_mod, "AsyncSessionLocal", sessions), patch.object(rec_mod.registry, "is_enabled", return_value=True):
+            pool = await rec_mod.load_reserves("2026-12-29", 1)
+            self.assertEqual([r.song_id for r in pool], [str(i) for i in range(26, 40)])
+            self.assertFalse(await rec_mod.load_reserves("2026-12-29", 2))
+            self.assertFalse(await rec_mod.load_reserves("2026-12-30", 1))
+
+    async def test_retry_never_publishes_stale_reserve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, batch = Path(tmp) / "work", Path(tmp) / "batch"
+            work.mkdir()
+            selected, stale = work / "selected.wav", work / "reserve.wav"
+            for path in (selected, stale):
+                path.write_bytes(wav(10))
+            manifest = {p.name: {"files": [p.name]} for p in (selected, stale)}
+            plex._publish_work_dir_to_batch_dir(work, batch, "2026-12-29", manifest, [selected])
+            self.assertTrue(stale.exists())
+            self.assertFalse((batch / stale.name).exists())
+            self.assertEqual(set(plex._load_batch_manifest(batch)["entries"]), {selected.name})
+
+    async def test_notice_streak_deprioritizes_kw_only_in_this_batch(self):
+        health = plex._BatchHealth()
+        rec = DailyRecommendation(source="kw", song_id="1", title="Test", artist="A", duration_ms=190000)
+        notice = StreamResult(url="https://test.invalid/notice", resolved_source="kw")
+
+        async def client(**kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=wav(6))))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(plex, "create_http_client", client):
+            for i in range(3):
+                with patch.object(plex, "resolve_cross_source_stream", AsyncMock(side_effect=[(notice, None), (None, None)])):
+                    fp, _ = await plex._materialize_rec_track(rec, i+1, Path(tmp), "320k", None, health=health)
+                    self.assertIsNone(fp)
+            self.assertEqual(health.reasons["酷我疑似提示音"], 3)
+            self.assertTrue(health.kw_last)
+            with patch.object(plex, "resolve_cross_source_stream", AsyncMock(return_value=(None, None))) as resolve:
+                await plex._materialize_rec_track(rec, 4, Path(tmp), "320k", None, health=health)
+                self.assertEqual(resolve.await_args_list[0].kwargs["excluded_sources"], {"kw"})
+                self.assertFalse(resolve.await_args_list[1].kwargs["excluded_sources"])
+            self.assertFalse(plex._BatchHealth().kw_last)
+            self.assertFalse(list(Path(tmp).iterdir()))
+
+    async def test_retry_budget_and_superseded_runs(self):
+        from app import main
+        cfg = plex.PlexSyncConfig(enabled=True, auto_sync_daily=True, url="http://plex.invalid", token="tok", section_id="1")
+        result = dict(failed_stage="downloading", run_id="run", batch_date="today")
+        with (
+            patch.object(main, "load_plex_config", AsyncMock(return_value=cfg)),
+            patch.object(main, "current_recommend_date", return_value="today"),
+            patch.object(main, "get_plex_sync_status", return_value=dict(running=False, run_id="run")),
+            patch.object(main, "sync_daily_to_plex", AsyncMock(return_value=result)) as sync,
+            patch.object(main.scheduler, "add_job") as schedule,
+        ):
+            await main._scheduled_plex_daily_sync()
+            self.assertEqual(schedule.call_args.kwargs["args"], [1, "run", "today"])
+            await main._scheduled_plex_daily_sync(1, "old", "today")
+            await main._scheduled_plex_daily_sync(1, "run", "yesterday")
+            self.assertEqual(sync.await_count, 1)
+            await main._scheduled_plex_daily_sync(3, "run", "today")
+            result["verified_in_playlist"] = 25
+            await main._scheduled_plex_daily_sync(1, "run", "today")
+            self.assertEqual(sync.await_count, 3)
+            self.assertEqual(schedule.call_count, 1)
+
     async def test_short_song_and_unknown_duration_are_not_notices(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(500))) as client:
             for duration in (6000, 0):
@@ -158,7 +250,7 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
             async def get(self, *args, **kwargs):
                 return httpx.Response(200)
 
-        async def run_case(trigger: str, ready_count: int):
+        async def run_case(trigger: str, ready_count: int, refill=False):
             with tempfile.TemporaryDirectory() as tmp:
                 recs = [
                     DailyRecommendation(
@@ -189,8 +281,14 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
                     auto_allow_partial=True,
                 )
 
+                reserves = [
+                    DailyRecommendation(title=title, artist="Tester", source="kw", norm_key=title)
+                    for title in ("Unavailable", "Reserve")
+                ] if refill else []
+                published_count = ready_count + int(refill and trigger == "scheduled")
+
                 async def fake_materialize(rec, idx, work_dir, *args, **kwargs):
-                    if idx <= ready_count:
+                    if idx <= ready_count or rec.title == "Reserve":
                         fp = work_dir / f"{idx:02d} - Tester - {rec.title}.mp3"
                         fp.write_bytes(b"audio")
                         return fp, "downloaded"
@@ -216,19 +314,21 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
                                 {
                                     "Part": [
                                         {
-                                            "file": f"/music/{c.staging_subdir}/2026-12-29/{i:02d} - Tester - Track {i}.mp3"
+                                            "file": f"/music/{c.staging_subdir}/2026-12-29/{i:02d} - Tester - "
+                                                    + (f"Track {i}" if i <= ready_count else "Reserve") + ".mp3"
                                         }
                                     ]
                                 }
                             ],
                         }
-                        for i in range(1, ready_count + 1)
+                        for i in range(1, published_count + 1)
                     ]
 
                 with (
                     patch.object(plex.settings, "music_dir", tmp),
                     patch.object(plex, "load_plex_config", AsyncMock(return_value=cfg)),
                     patch.object(plex, "get_daily_recommendations", AsyncMock()),
+                    patch.object(plex, "load_reserves", AsyncMock(return_value=reserves)),
                     patch.object(plex, "current_recommend_date", return_value="2026-12-29"),
                     patch.object(plex, "AsyncSessionLocal", return_value=FakeSession([recs, []])),
                     patch.object(plex.httpx, "AsyncClient", FakeHttpClient),
@@ -245,7 +345,7 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
                                 "playlist_updated": True,
                                 "playlist_id": "1",
                                 "playlist_name": "今日每日推荐",
-                                "verified_in_playlist": ready_count,
+                                "verified_in_playlist": published_count,
                                 "old_playlist_deleted": True,
                                 "pending_delete_ids": [],
                                 "delete_error": "",
@@ -272,10 +372,17 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("低于 80% 自动部分发布安全阈值", res_low["error"])
 
         # 3) manual + allow_partial=False + 4/5 -> still blocked even when auto_allow_partial=True
-        res_manual = await run_case("manual", 4)
+        res_manual = await run_case("manual", 4, refill=True)
         self.assertFalse(res_manual["ok"])
         self.assertTrue(res_manual["partial_prepare_blocked"])
         self.assertFalse(res_manual["auto_partial_used"])
+
+        restored = await run_case("scheduled", 4, refill=True)
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["replacements"], 1)
+        self.assertEqual(restored["failed"], 0)
+        self.assertEqual(restored["verified_in_playlist"], 5)
+        self.assertFalse(restored["auto_partial_used"])
 
     async def test_recommend_excludes_various_artists_seed(self):
         class FakeScalarResult:
