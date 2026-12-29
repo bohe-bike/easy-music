@@ -649,6 +649,9 @@
           <input v-model="plexForm.auto_allow_partial" type="checkbox" class="w-4 h-4 shrink-0" />
           <span>定时同步缺少量曲目时自动发布（≥80%）</span>
         </label>
+        <p class="text-xs" style="color: var(--text-secondary)">
+          定时同步会先换源，再用备用歌曲补位。发布失败后每隔 30 分钟重试，最多 3 次。手动同步保留原曲目。
+        </p>
       </div>
 
       <!-- Live sync progress or last sync summary -->
@@ -682,12 +685,22 @@
           <span class="px-2 py-0.5 rounded-md" style="background: var(--bg-panel)">
             准备：{{ plexStatus.last_result.prepared ?? 0 }}/{{ plexStatus.last_result.total }}
           </span>
+          <span v-if="plexStatus.last_result.replacements" class="px-2 py-0.5">
+            备用歌曲补位 {{ plexStatus.last_result.replacements }} 首
+          </span>
           <span class="px-2 py-0.5 rounded-md" style="background: var(--bg-panel)">
             Plex 扫描：{{ plexStatus.last_result.matched_in_plex ?? 0 }}
           </span>
           <span class="px-2 py-0.5 rounded-md" style="background: var(--bg-panel)">
             歌单已验证入列：{{ plexStatus.last_result.verified_in_playlist ?? 0 }}
           </span>
+          <div v-if="Object.keys(plexStatus.last_result.source_issues || {}).length" class="w-full">
+            音源异常（含已换源的尝试）
+            <span v-for="(count, reason) in plexStatus.last_result.source_issues" :key="reason" class="mr-2">
+              {{ reason }} {{ count }} 次
+            </span>
+            <span v-if="plexStatus.last_result.kw_deprioritized">本次同步已优先使用其他音源</span>
+          </div>
         </div>
         <div
           v-if="
