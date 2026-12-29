@@ -178,6 +178,7 @@ def verify_audio_file(
     expected_duration_ms: int = 0,
     expected_format: str = "",
     expected_bytes: int = 0,
+    reject_unknown_duration_short_ms: int = 0,
 ) -> tuple[bool, dict]:
     """Read back downloaded file via mutagen to verify real container, readability, size, and duration (#02)."""
     if not file_path.exists():
@@ -219,6 +220,17 @@ def verify_audio_file(
         integrity_err = _verify_container_integrity(file_path, real_fmt, actual_size, duration_ms, bitrate_kbps)
         if integrity_err:
             return False, {"reason": integrity_err}
+
+        if (
+            expected_duration_ms <= 0
+            and reject_unknown_duration_short_ms > 0
+            and duration_ms <= reject_unknown_duration_short_ms
+        ):
+            return False, {
+                "reason": f"原曲时长未知且返回音频异常短 ({duration_ms // 1000}s)，疑似试听或提示音",
+                "duration_ms": duration_ms,
+                "unknown_duration_short": True,
+            }
 
         # Strict duration tolerance: max(3s, expected * 2%) (#02)
         if expected_duration_ms > 0:

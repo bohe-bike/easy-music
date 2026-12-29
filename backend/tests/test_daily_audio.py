@@ -631,3 +631,194 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
             entries = plex._load_batch_manifest(batch)["entries"]
             self.assertIn("01 - Tester - Track 1/01 - Tester - Track 1.mp3", entries)
             self.assertIn("01 - Tester - Track 1/cover.jpg", entries["01 - Tester - Track 1/01 - Tester - Track 1.mp3"]["files"])
+
+    async def test_p0_01_local_retry_never_overwrites_library_cover_or_lyrics(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            music_root = Path(tmp)
+            lib_dir = music_root / "Artist" / "Album"
+            lib_dir.mkdir(parents=True)
+            lib_audio = lib_dir / "Song.wav"
+            lib_cover = lib_dir / "cover.jpg"
+            lib_lrc = lib_dir / "Song.lrc"
+            lib_audio.write_bytes(wav(190))
+            lib_cover.write_bytes(b"private-cover")
+            lib_lrc.write_text("private-lyrics", encoding="utf-8")
+
+            local_track = LibraryTrack(
+                id=1,
+                rel_path="Artist/Album/Song.wav",
+                title="Song",
+                artist="Artist",
+                album="Album",
+                norm_key="song|artist|",
+                duration_ms=190000,
+                is_offline=False,
+            )
+            rec = DailyRecommendation(
+                source="kw",
+                song_id="1",
+                title="Song",
+                artist="Artist",
+                album="Album",
+                cover_url="https://test.invalid/new.jpg",
+                duration_ms=190000,
+                norm_key="song|artist|",
+            )
+            work = music_root / "_DailyRecommend" / ".staging" / "2026-12-29"
+            work.mkdir(parents=True)
+
+            # 1) linked_local must copy cover.jpg and .lrc (never hardlink!)
+            with patch.object(plex.settings, "music_dir", tmp):
+                fp, st = await plex._materialize_rec_track(rec, 1, work, "320k", local_track)
+            self.assertEqual(st, "linked_local")
+            staged_cover = fp.parent / "cover.jpg"
+            staged_lrc = fp.with_suffix(".lrc")
+            self.assertNotEqual(os.stat(staged_cover).st_ino, os.stat(lib_cover).st_ino)
+            self.assertNotEqual(os.stat(staged_lrc).st_ino, os.stat(lib_lrc).st_ino)
+
+            # 2) Even if a legacy hardlink exists at cover.jpg / .lrc before network download,
+            #    atomic temp+replace must leave main library originals completely untouched!
+            fp.unlink()
+            staged_cover.unlink()
+            staged_lrc.unlink()
+            os.link(lib_cover, staged_cover)
+            os.link(lib_lrc, staged_lrc)
+
+            stream = StreamResult(url="https://test.invalid/audio.wav", audio_format="wav", resolved_source="kw")
+
+            async def fake_client(**kwargs):
+                return httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=wav(190))))
+
+            with (
+                patch.object(plex.settings, "music_dir", tmp),
+                patch.object(plex, "resolve_cross_source_stream", AsyncMock(return_value=(stream, None))),
+                patch.object(plex, "create_http_client", fake_client),
+                patch.object(plex, "_fetch_cover_bytes", AsyncMock(return_value=b"network-cover")),
+                patch.object(plex, "_fetch_lyric_for_rec", AsyncMock(return_value="network-lyrics")),
+                patch.object(plex, "write_audio_tags"),
+            ):
+                fp2, st2 = await plex._materialize_rec_track(rec, 1, work, "320k", None)
+
+            self.assertEqual(st2, "downloaded")
+            self.assertEqual(staged_cover.read_bytes(), b"network-cover")
+            self.assertEqual(staged_lrc.read_text(encoding="utf-8"), "network-lyrics")
+            self.assertEqual(lib_cover.read_bytes(), b"private-cover")
+            self.assertEqual(lib_lrc.read_text(encoding="utf-8"), "private-lyrics")
+            self.assertTrue(fp2.is_file())
+
+    async def test_p0_02_private_cover_and_lyrics_never_tracked_or_trashed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging_root = root / "_DailyRecommend"
+            plex._ensure_managed_staging_root(staging_root)
+            work = staging_root / ".staging" / "2026-12-28"
+            batch = staging_root / "2026-12-28"
+            stem = "01 - Artist - Song"
+            work_td = work / stem
+            batch_td = batch / stem
+            work_td.mkdir(parents=True)
+            batch_td.mkdir(parents=True)
+
+            # User puts private cover.jpg and .lrc inside published batch subdir
+            priv_cov = batch_td / "cover.jpg"
+            priv_lrc = batch_td / f"{stem}.lrc"
+            priv_cov.write_bytes(b"my-private-cover")
+            priv_lrc.write_text("my-private-lrc", encoding="utf-8")
+            plex._save_batch_manifest(batch, "2026-12-28", {})
+
+            # Easy Music stages audio + cover.jpg + .lrc in .staging/
+            staged_audio = work_td / f"{stem}.wav"
+            staged_audio.write_bytes(wav(190))
+            (work_td / "cover.jpg").write_bytes(b"staged-cover")
+            (work_td / f"{stem}.lrc").write_text("staged-lrc", encoding="utf-8")
+            rel_key = f"{stem}/{stem}.wav"
+            manifest = {
+                rel_key: {
+                    "files": [rel_key, f"{stem}/{stem}.lrc", f"{stem}/cover.jpg"],
+                    "origin": "downloaded",
+                    "verified_duration_ms": 190000,
+                    "promoted": False,
+                }
+            }
+            plex._publish_work_dir_to_batch_dir(work, batch, "2026-12-28", manifest, [staged_audio])
+
+            # Private sidecars must stay intact AND must NOT be registered as managed files!
+            self.assertEqual(priv_cov.read_bytes(), b"my-private-cover")
+            self.assertEqual(priv_lrc.read_text(encoding="utf-8"), "my-private-lrc")
+            pub_entry = plex._load_batch_manifest(batch)["entries"][rel_key]
+            self.assertEqual(pub_entry["files"], [rel_key])
+
+            # Next-day cleanup must recycle ONLY audio, keeping user's private cover.jpg & .lrc!
+            removed, suffixes = plex._cleanup_old_staging_dirs_with_paths(staging_root, keep_date="2026-12-29")
+            self.assertEqual(removed, 1)
+            self.assertEqual(suffixes, {f"/_dailyrecommend/2026-12-28/{rel_key}".lower()})
+            self.assertFalse((batch_td / f"{stem}.wav").exists())
+            self.assertEqual(priv_cov.read_bytes(), b"my-private-cover")
+            self.assertEqual(priv_lrc.read_text(encoding="utf-8"), "my-private-lrc")
+            self.assertFalse((staging_root / ".trash" / "2026-12-28" / "cover.jpg").exists())
+            self.assertFalse((staging_root / ".trash" / "2026-12-28" / f"{stem}.lrc").exists())
+
+    async def test_p1_01_kuwo_unknown_duration_short_notice_blocked_and_fallback(self):
+        from app.services.tagger import verify_audio_file
+
+        rec = DailyRecommendation(
+            source="kw", song_id="99", title="Mystery", artist="A", duration_ms=0, norm_key="mystery|a|"
+        )
+        kw_stream = StreamResult(url="https://test.invalid/kw6", audio_format="wav", resolved_source="kw")
+        alt_stream = StreamResult(url="https://test.invalid/alt190", audio_format="wav", resolved_source="ytmusic")
+
+        async def fake_client(**kwargs):
+            def serve(req):
+                return httpx.Response(200, content=wav(6 if req.url.path == "/kw6" else 190))
+            return httpx.AsyncClient(transport=httpx.MockTransport(serve))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case D: default verify_audio_file keeps real short tracks allowed when caller doesn't opt in
+            short_p = Path(tmp) / "real_short.wav"
+            short_p.write_bytes(wav(6))
+            ok_def, _ = verify_audio_file(short_p, expected_duration_ms=0)
+            self.assertTrue(ok_def)
+
+            # Case A: unknown duration + kw 6s notice + no detail -> rejected & fallback succeeds
+            health_a = plex._BatchHealth()
+            with (
+                patch.object(plex, "create_http_client", fake_client),
+                patch.object(plex, "resolve_cross_source_stream", AsyncMock(side_effect=[(kw_stream, None), (alt_stream, None)])),
+                patch.object(plex.registry.kw, "get_song_detail", AsyncMock(return_value=None)),
+                patch.object(plex, "_fetch_cover_bytes", AsyncMock(return_value=None)),
+                patch.object(plex, "_fetch_lyric_for_rec", AsyncMock(return_value="")),
+                patch.object(plex, "write_audio_tags"),
+            ):
+                fp_a, st_a = await plex._materialize_rec_track(rec, 1, Path(tmp) / "a", "320k", None, health=health_a)
+            self.assertEqual(st_a, "downloaded")
+            self.assertIsNotNone(fp_a)
+            self.assertEqual(health_a.reasons.get("酷我疑似提示音"), 1)
+
+            # Case B: unknown duration + kw 6s notice + no fallback -> failed
+            health_b = plex._BatchHealth()
+            with (
+                patch.object(plex, "create_http_client", fake_client),
+                patch.object(plex, "resolve_cross_source_stream", AsyncMock(side_effect=[(kw_stream, None), (None, None)])),
+                patch.object(plex.registry.kw, "get_song_detail", AsyncMock(return_value=None)),
+            ):
+                fp_b, st_b = await plex._materialize_rec_track(rec, 1, Path(tmp) / "b", "320k", None, health=health_b)
+            self.assertEqual((fp_b, st_b), (None, "failed"))
+            self.assertEqual(health_b.reasons.get("酷我疑似提示音"), 1)
+
+            # Case C: unknown batch duration, but kw get_song_detail confirms real 6s track -> accepted!
+            real_short_detail = TrackItem(source="kw", song_id="99", title="Mystery", artist="A", duration_ms=6000)
+            health_c = plex._BatchHealth()
+            with (
+                patch.object(plex, "create_http_client", fake_client),
+                patch.object(plex, "resolve_cross_source_stream", AsyncMock(return_value=(kw_stream, None))),
+                patch.object(plex.registry.kw, "get_song_detail", AsyncMock(return_value=real_short_detail)),
+                patch.object(plex, "_fetch_cover_bytes", AsyncMock(return_value=None)),
+                patch.object(plex, "_fetch_lyric_for_rec", AsyncMock(return_value="")),
+                patch.object(plex, "write_audio_tags"),
+            ):
+                fp_c, st_c = await plex._materialize_rec_track(rec, 1, Path(tmp) / "c", "320k", None, health=health_c)
+            self.assertEqual(st_c, "downloaded")
+            self.assertIsNotNone(fp_c)
+            self.assertEqual(health_c.reasons, {})

@@ -33,6 +33,7 @@ DEFAULT_STAGING_SUBDIR = "_DailyRecommend"
 DEFAULT_PLAYLIST_NAME = "今日每日推荐"
 DEFAULT_TRASH_RETENTION_DAYS = 7
 MIN_AUTO_PARTIAL_RATIO = 0.8
+_KUWO_UNKNOWN_DURATION_SHORT_MS = 35_000
 STAGING_MARKER_FILE = ".easy_music_plex_staging.json"
 BATCH_MANIFEST_FILE = ".easy_music_batch.json"
 TRASH_MANIFEST_FILE = ".easy_music_trash.json"
@@ -75,6 +76,34 @@ def _load_batch_manifest(batch_dir: Path) -> Optional[dict[str, Any]]:
     except Exception:
         return None
     return None
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write bytes to a sibling temp file and atomically replace target so hardlinks are never mutated."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(target: Path, text: str, encoding: str = "utf-8") -> None:
+    _atomic_write_bytes(target, text.encode(encoding))
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Create an independent copy via temp file + atomic replace (never hardlink sidecars)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        tmp.replace(dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _rel_posix(base_dir: Path, path: Path) -> str:
@@ -449,7 +478,16 @@ class _BatchHealth:
 
     def rejected(self, source: str, expected: int, info: dict) -> None:
         actual = info.get("duration_ms")
-        if source == "kw" and actual and actual <= 35000 and actual * 2 < expected:
+        is_kw_short = (
+            source == "kw"
+            and actual
+            and actual <= _KUWO_UNKNOWN_DURATION_SHORT_MS
+            and (
+                (expected > 0 and actual * 2 < expected)
+                or (expected <= 0 and bool(info.get("unknown_duration_short")))
+            )
+        )
+        if is_kw_short:
             self.record("酷我疑似提示音")
             self.kw_short_streak += 1
             if self.kw_short_streak >= 3:
@@ -547,18 +585,12 @@ async def _materialize_rec_track(
             if src_lrc.exists():
                 dst_lrc = dst_fp.with_suffix(".lrc")
                 if not dst_lrc.exists():
-                    try:
-                        os.link(src_lrc, dst_lrc)
-                    except OSError:
-                        shutil.copy2(src_lrc, dst_lrc)
+                    _atomic_copy_file(src_lrc, dst_lrc)
             src_cover = src_fp.parent / "cover.jpg"
             if src_cover.is_file():
                 dst_cover = track_dir / "cover.jpg"
                 if not dst_cover.exists():
-                    try:
-                        os.link(src_cover, dst_cover)
-                    except OSError:
-                        shutil.copy2(src_cover, dst_cover)
+                    _atomic_copy_file(src_cover, dst_cover)
             return dst_fp, "linked_local"
 
     health = health or _BatchHealth()
@@ -608,9 +640,28 @@ async def _materialize_rec_track(
                         async for chunk in resp.aiter_bytes(65536):
                             f.write(chunk)
 
-            ok_ver, ver_info = await asyncio.to_thread(verify_audio_file, part_path, rec.duration_ms or 0)
+            effective_expected_ms = int(rec.duration_ms or 0)
+            if effective_expected_ms <= 0 and alt is not None and getattr(alt, "duration_ms", 0):
+                effective_expected_ms = int(alt.duration_ms)
+            if effective_expected_ms <= 0 and source == "kw":
+                try:
+                    kw_provider = registry.get("kw")
+                    if kw_provider is not None:
+                        detail = await kw_provider.get_song_detail(stream_res.resolved_song_id or rec.song_id)
+                        if detail and detail.duration_ms:
+                            effective_expected_ms = int(detail.duration_ms)
+                except Exception:
+                    pass
+
+            reject_unknown_short = _KUWO_UNKNOWN_DURATION_SHORT_MS if source == "kw" else 0
+            ok_ver, ver_info = await asyncio.to_thread(
+                verify_audio_file,
+                part_path,
+                effective_expected_ms,
+                reject_unknown_duration_short_ms=reject_unknown_short,
+            )
             if not ok_ver:
-                health.rejected(source, rec.duration_ms or 0, ver_info)
+                health.rejected(source, effective_expected_ms, ver_info)
                 part_path.unlink(missing_ok=True)
                 continue
             if source == "kw":
@@ -620,7 +671,7 @@ async def _materialize_rec_track(
             final_path = track_dir / f"{stem_prefix}.{real_ext}"
             part_path.replace(final_path)
 
-            # Fetch cover & lyric and write clean tags + sibling cover.jpg so Plexamp displays distinct covers & synced lyrics
+            # Fetch cover & lyric and write clean tags + sibling cover.jpg atomically so hardlinks are never mutated
             cover_bytes, lrc_text = await asyncio.gather(
                 _fetch_cover_bytes(rec.cover_url),
                 _fetch_lyric_for_rec(rec, stream_res.resolved_source or rec.source, stream_res.resolved_song_id or rec.song_id),
@@ -636,9 +687,9 @@ async def _materialize_rec_track(
                 lyric_text=lrc_text,
             )
             if lrc_text:
-                final_path.with_suffix(".lrc").write_text(lrc_text, encoding="utf-8")
+                _atomic_write_text(final_path.with_suffix(".lrc"), lrc_text, encoding="utf-8")
             if cover_bytes:
-                (track_dir / "cover.jpg").write_bytes(cover_bytes)
+                _atomic_write_bytes(track_dir / "cover.jpg", cover_bytes)
 
             return final_path, "downloaded"
         except httpx.HTTPStatusError as exc:
@@ -1125,15 +1176,22 @@ def _publish_work_dir_to_batch_dir(
         if fp is None:
             updated_ordered.append(None)
             continue
+        rel_key = _entry_key(fp)
+        prior = published.get(rel_key)
+        prior_files = set(prior.get("files") or []) if isinstance(prior, dict) else set()
         if _is_under_dir(batch_dir, fp):
+            owned = [rel_key] + [
+                f for f in (prior.get("files") or []) if isinstance(prior, dict) and f != rel_key and (batch_dir / f).is_file()
+            ]
+            base_entry = dict(manifest_entries.get(rel_key) or (prior if isinstance(prior, dict) else {}))
+            base_entry["files"] = owned
+            published[rel_key] = base_entry
             updated_ordered.append(fp)
             continue
-        rel_key = _entry_key(fp)
         dst_fp = batch_dir / rel_key
         dst_fp.parent.mkdir(parents=True, exist_ok=True)
         if dst_fp.exists():
-            prior = published.get(rel_key)
-            if not isinstance(prior, dict) or rel_key not in prior.get("files", []) or dst_fp.is_symlink():
+            if not isinstance(prior, dict) or rel_key not in prior_files or dst_fp.is_symlink():
                 raise RuntimeError(f"发布时发现未受管同名文件，已保留原件：{rel_key}")
             expected = int(manifest_entries[rel_key].get("verified_duration_ms") or 0)
             if not verify_audio_file(fp, expected)[0]:
@@ -1151,23 +1209,47 @@ def _publish_work_dir_to_batch_dir(
                 raise RuntimeError(f"发布后校验失败，已恢复原件：{rel_key}")
         else:
             shutil.move(str(fp), str(dst_fp))
+
+        owned = [rel_key]
         src_lrc = fp.with_suffix(".lrc")
         dst_lrc = dst_fp.with_suffix(".lrc")
-        if src_lrc.exists() and not dst_lrc.exists():
-            shutil.move(str(src_lrc), str(dst_lrc))
+        rel_lrc = _rel_posix(batch_dir, dst_lrc)
+        if src_lrc.exists():
+            if not dst_lrc.exists():
+                shutil.move(str(src_lrc), str(dst_lrc))
+                owned.append(rel_lrc)
+            else:
+                src_lrc.unlink(missing_ok=True)
+                if rel_lrc in prior_files:
+                    owned.append(rel_lrc)
+        elif rel_lrc in prior_files and dst_lrc.exists():
+            owned.append(rel_lrc)
+
         if fp.parent != work_dir:
             src_cover = fp.parent / "cover.jpg"
             dst_cover = dst_fp.parent / "cover.jpg"
-            if src_cover.exists() and not dst_cover.exists():
-                shutil.move(str(src_cover), str(dst_cover))
+            rel_cov = _rel_posix(batch_dir, dst_cover)
+            if src_cover.exists():
+                if not dst_cover.exists():
+                    shutil.move(str(src_cover), str(dst_cover))
+                    owned.append(rel_cov)
+                else:
+                    src_cover.unlink(missing_ok=True)
+                    if rel_cov in prior_files:
+                        owned.append(rel_cov)
+            elif rel_cov in prior_files and dst_cover.exists():
+                owned.append(rel_cov)
             try:
                 if fp.parent.exists() and not any(fp.parent.iterdir()):
                     fp.parent.rmdir()
             except OSError:
                 pass
+
+        entry_copy = dict(manifest_entries.get(rel_key) or {})
+        entry_copy["files"] = owned
+        published[rel_key] = entry_copy
         updated_ordered.append(dst_fp)
 
-    published.update({k: v for k, v in manifest_entries.items() if k in selected})
     _save_batch_manifest(batch_dir, batch_date, published)
     if stray_audio:
         _save_batch_manifest(work_dir, batch_date, {k: v for k, v in manifest_entries.items() if (work_dir / k).is_file()})
@@ -1940,8 +2022,9 @@ async def sync_daily_to_plex(
                 batch_dir = staging_root / batch_date
 
                 pub_manifest = (_load_batch_manifest(batch_dir) or {"entries": {}}) if batch_dir.exists() else {"entries": {}}
+                pub_entries = dict(pub_manifest.get("entries") or {})
                 work_manifest = _load_batch_manifest(work_dir) or {"entries": {}}
-                manifest_entries: dict[str, Any] = dict(pub_manifest.get("entries") or {})
+                manifest_entries: dict[str, Any] = dict(pub_entries)
                 for k, v in (work_manifest.get("entries") or {}).items():
                     if k in manifest_entries and isinstance(manifest_entries[k], dict) and isinstance(v, dict):
                         merged = dict(v)
@@ -1977,11 +2060,24 @@ async def sync_daily_to_plex(
                         if fp is not None:
                             base_root = batch_dir if (batch_dir.exists() and _is_under_dir(batch_dir, fp)) else work_dir
                             rel_key = _rel_posix(base_root, fp)
-                            tracked = [rel_key]
-                            if fp.with_suffix(".lrc").exists():
-                                tracked.append(_rel_posix(base_root, fp.with_suffix(".lrc")))
-                            if fp.parent != base_root and (fp.parent / "cover.jpg").exists():
-                                tracked.append(_rel_posix(base_root, fp.parent / "cover.jpg"))
+                            if base_root == batch_dir:
+                                pub_entry = pub_entries.get(rel_key) if isinstance(pub_entries.get(rel_key), dict) else {}
+                                prior_owned = set(pub_entry.get("files") or [])
+                                tracked = [rel_key]
+                                if fp.with_suffix(".lrc").exists():
+                                    rel_lrc = _rel_posix(base_root, fp.with_suffix(".lrc"))
+                                    if rel_lrc in prior_owned:
+                                        tracked.append(rel_lrc)
+                                if fp.parent != base_root and (fp.parent / "cover.jpg").exists():
+                                    rel_cov = _rel_posix(base_root, fp.parent / "cover.jpg")
+                                    if rel_cov in prior_owned:
+                                        tracked.append(rel_cov)
+                            else:
+                                tracked = [rel_key]
+                                if fp.with_suffix(".lrc").exists():
+                                    tracked.append(_rel_posix(base_root, fp.with_suffix(".lrc")))
+                                if fp.parent != base_root and (fp.parent / "cover.jpg").exists():
+                                    tracked.append(_rel_posix(base_root, fp.parent / "cover.jpg"))
                             prev_entry = manifest_entries.get(rel_key) or manifest_entries.get(fp.name) or {}
                             origin_kind = (
                                 "linked_local"
