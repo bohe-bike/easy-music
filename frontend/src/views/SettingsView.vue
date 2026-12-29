@@ -645,6 +645,10 @@
           <input v-model="plexForm.auto_empty_trash" type="checkbox" class="w-4 h-4 shrink-0" />
           <span>清空 Plex 回收站（仅限专用库）</span>
         </label>
+        <label class="flex items-center gap-2 cursor-pointer" style="color: var(--text-secondary)">
+          <input v-model="plexForm.auto_allow_partial" type="checkbox" class="w-4 h-4 shrink-0" />
+          <span>定时同步缺少量曲目时自动发布（≥80%）</span>
+        </label>
       </div>
 
       <!-- Live sync progress or last sync summary -->
@@ -708,8 +712,8 @@
             <div style="opacity: 0.9">
               {{
                 plexForm.auto_cleanup
-                  ? "仅发布已准备/已扫入的歌曲会替换旧歌单，并在成功后清理往期未收藏的旧批次文件（定时同步仍保持默认完整保护）。"
-                  : "仅发布已准备/已扫入的歌曲会替换旧歌单，当前已关闭自动清理，往期批次文件将保留（定时同步仍保持默认完整保护）。"
+                  ? "仅发布已准备/已扫入的歌曲会替换旧歌单，并在成功后清理往期未收藏的旧批次文件（定时同步在开启「缺少量曲目自动发布」且达成率 ≥80% 时会自动发布）。"
+                  : "仅发布已准备/已扫入的歌曲会替换旧歌单，当前已关闭自动清理，往期批次文件将保留（定时同步在开启「缺少量曲目自动发布」且达成率 ≥80% 时会自动发布）。"
               }}
             </div>
           </div>
@@ -931,6 +935,7 @@ const plexForm = reactive({
   auto_cleanup: true,
   auto_empty_trash: false,
   auto_sync_daily: true,
+  auto_allow_partial: false,
 });
 const plexSections = ref<Array<{ id: string; title: string; locations: string[] }>>([]);
 const plexServerName = ref("");
@@ -1166,6 +1171,7 @@ function applyPlexPayload(data: any) {
     plexForm.auto_cleanup = c.auto_cleanup !== false;
     plexForm.auto_empty_trash = Boolean(c.auto_empty_trash);
     plexForm.auto_sync_daily = c.auto_sync_daily !== false;
+    plexForm.auto_allow_partial = Boolean(c.auto_allow_partial);
   }
   if (data?.status) {
     Object.assign(plexStatus, data.status);
@@ -1242,6 +1248,7 @@ async function savePlexConfig(): Promise<boolean> {
     auto_cleanup: plexForm.auto_cleanup,
     auto_empty_trash: plexForm.auto_empty_trash,
     auto_sync_daily: plexForm.auto_sync_daily,
+    auto_allow_partial: plexForm.auto_allow_partial,
   };
   if (plexForm.token.trim()) {
     payload.token = plexForm.token.trim();

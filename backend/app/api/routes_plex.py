@@ -38,6 +38,7 @@ class PlexConfigUpdateRequest(BaseModel):
     auto_cleanup: Optional[bool] = None
     auto_empty_trash: Optional[bool] = None
     auto_sync_daily: Optional[bool] = None
+    auto_allow_partial: Optional[bool] = None
 
 
 class PlexTestRequest(BaseModel):
@@ -59,6 +60,7 @@ def _serialize_config(cfg) -> dict:
         "auto_cleanup": cfg.auto_cleanup,
         "auto_empty_trash": cfg.auto_empty_trash,
         "auto_sync_daily": cfg.auto_sync_daily,
+        "auto_allow_partial": cfg.auto_allow_partial,
     }
 
 

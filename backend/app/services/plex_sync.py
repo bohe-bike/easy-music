@@ -32,6 +32,7 @@ from app.services.tagger import build_target_path, sanitize_filename, verify_aud
 DEFAULT_STAGING_SUBDIR = "_DailyRecommend"
 DEFAULT_PLAYLIST_NAME = "今日每日推荐"
 DEFAULT_TRASH_RETENTION_DAYS = 7
+MIN_AUTO_PARTIAL_RATIO = 0.8
 STAGING_MARKER_FILE = ".easy_music_plex_staging.json"
 BATCH_MANIFEST_FILE = ".easy_music_batch.json"
 TRASH_MANIFEST_FILE = ".easy_music_trash.json"
@@ -118,6 +119,7 @@ class PlexSyncConfig:
     auto_cleanup: bool = True
     auto_empty_trash: bool = False
     auto_sync_daily: bool = True
+    auto_allow_partial: bool = False
 
 
 @dataclass
@@ -152,6 +154,7 @@ async def load_plex_config() -> PlexSyncConfig:
         # Shared libraries must NOT auto-empty Plex trash by default (P1-04)
         auto_empty_trash = (await get_setting_value(session, "plex.auto_empty_trash", "false")).lower() == "true"
         auto_sync_daily = (await get_setting_value(session, "plex.auto_sync_daily", "true")).lower() != "false"
+        auto_allow_partial = (await get_setting_value(session, "plex.auto_allow_partial", "false")).lower() == "true"
 
         if not _sync_state.last_sync_at:
             last_json = await get_setting_value(session, "plex.last_sync_json", "")
@@ -178,6 +181,7 @@ async def load_plex_config() -> PlexSyncConfig:
         auto_cleanup=auto_cleanup,
         auto_empty_trash=auto_empty_trash,
         auto_sync_daily=auto_sync_daily,
+        auto_allow_partial=auto_allow_partial,
     )
 
 
@@ -218,6 +222,8 @@ async def save_plex_config(updates: dict[str, Any]) -> PlexSyncConfig:
             await set_setting_value(session, "plex.auto_empty_trash", "true" if updates["auto_empty_trash"] else "false")
         if "auto_sync_daily" in updates and updates["auto_sync_daily"] is not None:
             await set_setting_value(session, "plex.auto_sync_daily", "true" if updates["auto_sync_daily"] else "false")
+        if "auto_allow_partial" in updates and updates["auto_allow_partial"] is not None:
+            await set_setting_value(session, "plex.auto_allow_partial", "true" if updates["auto_allow_partial"] else "false")
     return await load_plex_config()
 
 
@@ -1684,6 +1690,7 @@ async def sync_daily_to_plex(
         plex_unscanned = 0
         partial_prepare_blocked = False
         partial_scan_blocked = False
+        auto_partial_used = False
         playlist_updated = False
         effective_playlist_name = cfg.playlist_name
 
@@ -1852,17 +1859,30 @@ async def sync_daily_to_plex(
                 if not ready_files:
                     raise RuntimeError("今日推荐曲目全部准备失败，已中止同步并保留往期文件与旧歌单")
 
-                if len(ready_files) < len(recs) and not allow_partial:
+                auto_partial_prepare_ok = (
+                    trigger == "scheduled"
+                    and cfg.auto_allow_partial
+                    and len(recs) > 0
+                    and (len(ready_files) / len(recs)) >= MIN_AUTO_PARTIAL_RATIO
+                )
+                if len(ready_files) < len(recs) and not allow_partial and not auto_partial_prepare_ok:
                     partial_prepare_blocked = True
                     isolation_note = (
                         f"已隔离在 {STAGING_PREP_DIR}/{batch_date}（未暴露给 Plex）"
                         if not batch_dir.exists()
                         else f"新增待补曲目已隔离在 {STAGING_PREP_DIR}/{batch_date}"
                     )
+                    threshold_note = (
+                        "（低于 80% 自动部分发布安全阈值）"
+                        if trigger == "scheduled" and cfg.auto_allow_partial
+                        else ""
+                    )
                     raise RuntimeError(
-                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，缺失 {len(recs) - len(ready_files)} 首），"
+                        f"今日推荐准备不完整（已准备 {len(ready_files)}/{len(recs)} 首，缺失 {len(recs) - len(ready_files)} 首）{threshold_note}，"
                         f"{isolation_note}，已保留旧歌单并暂停清理（如需发布部分结果请显式启用 allow_partial）"
                     )
+                if len(ready_files) < len(recs) and auto_partial_prepare_ok:
+                    auto_partial_used = True
 
                 # All required tracks are ready (or allow_partial=True): atomically expose batch_dir to Plex!
                 _sync_state.stage = "publishing"
@@ -1938,11 +1958,24 @@ async def sync_daily_to_plex(
                     raise RuntimeError("Plex 未扫描到今日批次路径下的新音频，已保留旧歌单并跳过清理")
 
                 plex_unscanned = len(ready_files) - matched_in_plex
-                if plex_unscanned > 0 and not allow_partial:
+                auto_partial_scan_ok = (
+                    trigger == "scheduled"
+                    and cfg.auto_allow_partial
+                    and len(ready_files) > 0
+                    and (matched_in_plex / len(ready_files)) >= MIN_AUTO_PARTIAL_RATIO
+                )
+                if plex_unscanned > 0 and not allow_partial and not auto_partial_scan_ok:
                     partial_scan_blocked = True
-                    raise RuntimeError(
-                        f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {plex_unscanned} 首），已保留旧歌单并跳过清理（如需发布已扫入歌曲请显式启用 allow_partial）"
+                    threshold_note = (
+                        "（低于 80% 自动部分发布安全阈值）"
+                        if trigger == "scheduled" and cfg.auto_allow_partial
+                        else ""
                     )
+                    raise RuntimeError(
+                        f"Plex 扫描不完整（仅匹配今日批次 {matched_in_plex}/{len(ready_files)} 首，缺失 {plex_unscanned} 首）{threshold_note}，已保留旧歌单并跳过清理（如需发布已扫入歌曲请显式启用 allow_partial）"
+                    )
+                if plex_unscanned > 0 and auto_partial_scan_ok:
+                    auto_partial_used = True
 
                 # 6. Safely create/verify new managed Plex playlist BEFORE removing old managed playlist (P0, P1)
                 _sync_state.stage = "updating_playlist"
@@ -2044,6 +2077,7 @@ async def sync_daily_to_plex(
                     "partial_success": partial_success,
                     "partial_prepare_blocked": False,
                     "partial_scan_blocked": False,
+                    "auto_partial_used": auto_partial_used,
                     "batch_date": batch_date,
                     "total": len(recs),
                     "prepared": len(ready_files),
@@ -2094,6 +2128,7 @@ async def sync_daily_to_plex(
                 "verified_in_playlist": verified_in_playlist,
                 "partial_prepare_blocked": partial_prepare_blocked,
                 "partial_scan_blocked": partial_scan_blocked,
+                "auto_partial_used": auto_partial_used,
                 "auto_cleanup": cfg.auto_cleanup,
             }
             await _persist_last_sync_state()

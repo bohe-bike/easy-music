@@ -61,13 +61,14 @@ async def _load_library_profile() -> tuple[list[tuple[str, int]], list[LibraryTr
         ).scalars().all()
         disliked = set((await session.execute(select(DislikedTrack.norm_key))).scalars().all())
 
+    _ignored_seed_artists = {"群星", "unknown", "未知歌手", "various artists", "v.a.", "va"}
     artist_counter: Counter[str] = Counter()
     in_lib_keys: set[str] = set()
     for t in tracks:
         if t.norm_key:
             in_lib_keys.add(t.norm_key)
         for a in split_artists(t.artist):
-            if a and a not in ("群星", "Unknown", "未知歌手"):
+            if a and a.strip().lower() not in _ignored_seed_artists:
                 artist_counter[a] += 1
     return artist_counter.most_common(40), tracks, in_lib_keys, disliked
 

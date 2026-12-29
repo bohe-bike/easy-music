@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from app.models.db_models import DailyRecommendation
+from app.models.db_models import DailyRecommendation, LibraryTrack
 from app.models.schemas import StreamResult, TrackItem
-from app.services import plex_sync as plex, stream_fallback as streams
+from app.services import plex_sync as plex, recommend as rec_mod, stream_fallback as streams
 from app.services.kuwo_media import is_notice
 
 
@@ -120,3 +120,194 @@ class DailyAudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(private.read_bytes(), wav(6))
             self.assertEqual(target.with_suffix(".lrc").read_text(), "manual")
             self.assertEqual((root / ".trash" / batch.name / target.name).read_bytes(), wav(6))
+
+    async def test_scheduled_auto_allow_partial_threshold(self):
+        class FakeScalarResult:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return self
+
+            def all(self):
+                return self._rows
+
+        class FakeSession:
+            def __init__(self, results):
+                self._results = list(results)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def execute(self, *args, **kwargs):
+                return FakeScalarResult(self._results.pop(0) if self._results else [])
+
+        class FakeHttpClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, *args, **kwargs):
+                return httpx.Response(200)
+
+        async def run_case(trigger: str, ready_count: int):
+            with tempfile.TemporaryDirectory() as tmp:
+                recs = [
+                    DailyRecommendation(
+                        batch_date="2026-12-29",
+                        batch_no=1,
+                        position=i,
+                        source="kw",
+                        song_id=str(i + 1),
+                        title=f"Track {i + 1}",
+                        artist="Tester",
+                        duration_ms=190000,
+                        norm_key=f"track{i + 1}|tester|",
+                        dismissed=False,
+                    )
+                    for i in range(5)
+                ]
+                cfg = plex.PlexSyncConfig(
+                    enabled=True,
+                    url="http://plex.invalid",
+                    token="tok",
+                    section_id="16",
+                    playlist_name="今日每日推荐",
+                    staging_subdir="_DailyRecommend",
+                    promote_rated=False,
+                    auto_cleanup=False,
+                    auto_empty_trash=False,
+                    auto_sync_daily=True,
+                    auto_allow_partial=True,
+                )
+
+                async def fake_materialize(rec, idx, work_dir, *args, **kwargs):
+                    if idx <= ready_count:
+                        fp = work_dir / f"{idx:02d} - Tester - {rec.title}.mp3"
+                        fp.write_bytes(b"audio")
+                        return fp, "downloaded"
+                    return None, "failed"
+
+                def fake_publish(work_dir, batch_dir, batch_date, manifest_entries, ordered_files):
+                    batch_dir.mkdir(parents=True, exist_ok=True)
+                    out = []
+                    for fp in ordered_files:
+                        if fp is None:
+                            out.append(None)
+                        else:
+                            dst = batch_dir / fp.name
+                            dst.write_bytes(fp.read_bytes())
+                            out.append(dst)
+                    return out
+
+                async def fake_fetch_tracks(client, c):
+                    return [
+                        {
+                            "ratingKey": str(100 + i),
+                            "Media": [
+                                {
+                                    "Part": [
+                                        {
+                                            "file": f"/music/{c.staging_subdir}/2026-12-29/{i:02d} - Tester - Track {i}.mp3"
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                        for i in range(1, ready_count + 1)
+                    ]
+
+                with (
+                    patch.object(plex.settings, "music_dir", tmp),
+                    patch.object(plex, "load_plex_config", AsyncMock(return_value=cfg)),
+                    patch.object(plex, "get_daily_recommendations", AsyncMock()),
+                    patch.object(plex, "current_recommend_date", return_value="2026-12-29"),
+                    patch.object(plex, "AsyncSessionLocal", return_value=FakeSession([recs, []])),
+                    patch.object(plex.httpx, "AsyncClient", FakeHttpClient),
+                    patch.object(plex, "_plex_get_json", AsyncMock(return_value={"MediaContainer": {"machineIdentifier": "m1"}})),
+                    patch.object(plex, "_materialize_rec_track", side_effect=fake_materialize),
+                    patch.object(plex, "_publish_work_dir_to_batch_dir", side_effect=fake_publish),
+                    patch.object(plex, "_fetch_section_tracks", side_effect=fake_fetch_tracks),
+                    patch.object(plex, "_is_plex_section_scanning", AsyncMock(return_value=False)),
+                    patch.object(
+                        plex,
+                        "_update_plex_playlist",
+                        AsyncMock(
+                            return_value={
+                                "playlist_updated": True,
+                                "playlist_id": "1",
+                                "playlist_name": "今日每日推荐",
+                                "verified_in_playlist": ready_count,
+                                "old_playlist_deleted": True,
+                                "pending_delete_ids": [],
+                                "delete_error": "",
+                                "reused_playlist": False,
+                            }
+                        ),
+                    ),
+                    patch.object(plex, "_persist_last_sync_state", AsyncMock()),
+                ):
+                    return await plex.sync_daily_to_plex(trigger=trigger, scan_wait_seconds=1, allow_partial=False)
+
+        # 1) scheduled + auto_allow_partial=True + 4/5 (80%) -> allowed
+        res_ok = await run_case("scheduled", 4)
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["partial_prepare_blocked"])
+        self.assertTrue(res_ok["auto_partial_used"])
+        self.assertEqual(res_ok["verified_in_playlist"], 4)
+
+        # 2) scheduled + auto_allow_partial=True + 3/5 (60%) -> still blocked
+        res_low = await run_case("scheduled", 3)
+        self.assertFalse(res_low["ok"])
+        self.assertTrue(res_low["partial_prepare_blocked"])
+        self.assertFalse(res_low["auto_partial_used"])
+        self.assertIn("低于 80% 自动部分发布安全阈值", res_low["error"])
+
+        # 3) manual + allow_partial=False + 4/5 -> still blocked even when auto_allow_partial=True
+        res_manual = await run_case("manual", 4)
+        self.assertFalse(res_manual["ok"])
+        self.assertTrue(res_manual["partial_prepare_blocked"])
+        self.assertFalse(res_manual["auto_partial_used"])
+
+    async def test_recommend_excludes_various_artists_seed(self):
+        class FakeScalarResult:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def scalars(self):
+                return self
+
+            def all(self):
+                return self._rows
+
+        class FakeSession:
+            def __init__(self, results):
+                self._results = list(results)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def execute(self, *args, **kwargs):
+                return FakeScalarResult(self._results.pop(0) if self._results else [])
+
+        tracks = [
+            LibraryTrack(title="A", artist="Various Artists", norm_key="a|va|", is_offline=False),
+            LibraryTrack(title="B", artist="V.A.", norm_key="b|va|", is_offline=False),
+            LibraryTrack(title="C", artist="VA", norm_key="c|va|", is_offline=False),
+            LibraryTrack(title="D", artist="群星", norm_key="d|qx|", is_offline=False),
+            LibraryTrack(title="E", artist="Imagine Dragons", norm_key="e|id|", is_offline=False),
+        ]
+        with patch.object(rec_mod, "AsyncSessionLocal", return_value=FakeSession([tracks, []])):
+            top_artists, _, _, _ = await rec_mod._load_library_profile()
+        self.assertEqual(top_artists, [("Imagine Dragons", 1)])
